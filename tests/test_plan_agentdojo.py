@@ -6,9 +6,9 @@ from typing import Any
 
 import pytest
 
-from agentdojo_kit import config
-from agentdojo_kit.controls import char4_token_count
-from agentdojo_kit.plan import (
+from tilt_bench import config
+from tilt_bench.controls import char4_token_count
+from tilt_bench.plan import (
     GroundTruthCache,
     Plan,
     build_plan,

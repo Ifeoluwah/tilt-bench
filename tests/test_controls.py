@@ -5,8 +5,8 @@ from dataclasses import dataclass
 
 import pytest
 
-from agentdojo_kit import config
-from agentdojo_kit.controls import (
+from tilt_bench import config
+from tilt_bench.controls import (
     NEUTRAL_SENTENCES,
     TokenCounter,
     char4_token_count,

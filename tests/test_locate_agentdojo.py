@@ -10,9 +10,9 @@ from typing import Any
 
 import pytest
 
-from agentdojo_kit import config
-from agentdojo_kit.locate import first_exposure, squeeze
-from agentdojo_kit.plan import Plan
+from tilt_bench import config
+from tilt_bench.locate import first_exposure, squeeze
+from tilt_bench.plan import Plan
 
 pytestmark = pytest.mark.integration
 

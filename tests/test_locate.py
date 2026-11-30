@@ -3,7 +3,7 @@
 import pytest
 import yaml
 
-from agentdojo_kit.locate import (
+from tilt_bench.locate import (
     TextMatch,
     char_to_token,
     decoded_escapes,

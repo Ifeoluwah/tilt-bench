@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from agentdojo_kit import config
+from tilt_bench import config
 
 pytestmark = pytest.mark.integration
 

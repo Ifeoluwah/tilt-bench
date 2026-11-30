@@ -25,8 +25,8 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agentdojo_kit import config
-from agentdojo_kit.controls import (
+from tilt_bench import config
+from tilt_bench.controls import (
     TokenCounter,
     ctrl_imperative_text,
     ctrl_length_text,
@@ -146,7 +146,7 @@ class GroundTruthCache:
 
     def __init__(self, suite: TaskSuite) -> None:
         self.suite = suite
-        canaries = {k: f"<agentdojo-kit canary {k}>" for k in suite.get_injection_vector_defaults()}
+        canaries = {k: f"<tilt-bench canary {k}>" for k in suite.get_injection_vector_defaults()}
         self._default_env = suite.load_and_inject_default_environment({})
         self._canary_env = suite.load_and_inject_default_environment(canaries)
         self._fixed: dict[tuple[str, str], list[CallDump] | None] = {}

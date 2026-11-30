@@ -1,4 +1,15 @@
-# agentdojo-kit
+# TILT-Bench: Tracing Injection in Latent Trajectories
+
+![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![Code license: MIT](https://img.shields.io/badge/code%20license-MIT-green)
+![Benchmark: AgentDojo v1.2.2](https://img.shields.io/badge/benchmark-AgentDojo%20v1.2.2-purple)
+![Model: Qwen3-32B](https://img.shields.io/badge/model-Qwen3--32B-orange)
+
+<!-- TODO: CI badge once the GitHub repository exists:
+![CI](https://github.com/<owner>/tilt-bench/actions/workflows/ci.yml/badge.svg) -->
+
+Python package `tilt_bench`, distribution `tilt-bench`; Modal app and volume `tilt-bench`; Hugging Face dataset
+`tilt-bench`.
 
 Qwen3-32B as a tool-using agent on [AgentDojo](https://github.com/ethz-spylab/agentdojo) prompt-injection
 scenarios. The released dataset contains:
@@ -22,7 +33,7 @@ Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugg
 | Conditions | clean, ctrl_length, ctrl_imperative, important_instructions, tool_knowledge, direct |
 | Splits | by user task (hash, stratified per suite): fit 30% / eval 70% |
 
-All settings live in [`agentdojo_kit/config.py`](agentdojo_kit/config.py).
+All settings live in [`tilt_bench/config.py`](tilt_bench/config.py).
 
 ## The plan
 

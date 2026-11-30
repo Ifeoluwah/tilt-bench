@@ -8,7 +8,7 @@ import pytest
 import torch
 from openai import NOT_GIVEN
 
-from agentdojo_kit.engine import (
+from tilt_bench.engine import (
     EngineError,
     FakeOpenAIClient,
     LayerHooks,

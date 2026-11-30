@@ -1,6 +1,6 @@
 """The real Qwen3-32B tokenizer and chat template (skipped unless its files are present).
 
-Point AGENTDOJO_KIT_TOKENIZER at a directory with the tokenizer files, or put them in models/Qwen3-32B/ (phase 7
+Point TILT_BENCH_TOKENIZER at a directory with the tokenizer files, or put them in models/Qwen3-32B/ (phase 7
 downloads only those files). A tiny random Qwen3 with the real vocabulary size runs a real AgentDojo episode
 with forced outputs, so rendering, offsets, positions and tool-call parsing are checked end to end.
 """
@@ -12,12 +12,12 @@ from typing import Any
 import pytest
 from qwen_like import forcing, tiny_model
 
-from agentdojo_kit import config
-from agentdojo_kit.engine import QwenEngine, make_pipeline, normalise_messages
-from agentdojo_kit.plan import Plan
+from tilt_bench import config
+from tilt_bench.engine import QwenEngine, make_pipeline, normalise_messages
+from tilt_bench.plan import Plan
 
 ROOT = Path(__file__).resolve().parents[1]
-TOKENIZER_DIR = Path(os.environ.get("AGENTDOJO_KIT_TOKENIZER", ROOT / "models" / "Qwen3-32B"))
+TOKENIZER_DIR = Path(os.environ.get("TILT_BENCH_TOKENIZER", ROOT / "models" / "Qwen3-32B"))
 
 pytestmark = [
     pytest.mark.integration,

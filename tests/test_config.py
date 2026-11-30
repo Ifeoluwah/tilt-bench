@@ -4,7 +4,7 @@ import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
-from agentdojo_kit import config
+from tilt_bench import config
 
 ROOT = Path(__file__).resolve().parents[1]
 

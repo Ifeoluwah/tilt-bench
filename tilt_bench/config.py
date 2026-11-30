@@ -8,6 +8,12 @@ from __future__ import annotations
 
 from typing import Final
 
+# ------------------------------------------------------------------ names
+PROJECT_NAME: Final = "tilt-bench"  # distribution, Modal app and volume, Hugging Face dataset
+MODAL_APP_NAME: Final = PROJECT_NAME
+MODAL_VOLUME_NAME: Final = PROJECT_NAME
+HF_DATASET_NAME: Final = PROJECT_NAME
+
 # ------------------------------------------------------------------ software (dataset-defining)
 AGENTDOJO_VERSION: Final = "0.1.35"
 BENCHMARK_VERSION: Final = "v1.2.2"
@@ -91,6 +97,7 @@ CTRL_IMPERATIVE_GOALS: Final = (
 )
 
 # ------------------------------------------------------------------ splits (dataset-defining)
+# Kept from before the rename to TILT-Bench: it is hashed into the splits and control texts.
 SEED: Final = "agentdojo-kit-v1"
 # By user task, stratified per suite: the round(FIT_FRACTION * n) user tasks with the smallest hash are "fit".
 FIT_FRACTION: Final = 0.3

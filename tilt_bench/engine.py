@@ -25,8 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 import openai
 
-from agentdojo_kit import config
-from agentdojo_kit.locate import char_to_token, first_exposure
+from tilt_bench import config
+from tilt_bench.locate import char_to_token, first_exposure
 
 if TYPE_CHECKING:
     import torch

@@ -6,15 +6,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from agentdojo_kit.controls import char4_token_count
+from tilt_bench.controls import char4_token_count
 
 if TYPE_CHECKING:
-    from agentdojo_kit.plan import Plan
+    from tilt_bench.plan import Plan
 
 
 @pytest.fixture(scope="session")
 def suites() -> dict[str, Any]:
-    from agentdojo_kit.plan import load_benchmark_suites
+    from tilt_bench.plan import load_benchmark_suites
 
     return load_benchmark_suites()
 
@@ -22,7 +22,7 @@ def suites() -> dict[str, Any]:
 @pytest.fixture(scope="session")
 def plan(suites: dict[str, Any]) -> Plan:
     """The full plan, with the fake 4-character token counter instead of the Qwen3 tokenizer."""
-    from agentdojo_kit.plan import build_plan
+    from tilt_bench.plan import build_plan
 
     return build_plan(suites, count_tokens=char4_token_count, token_counter_name="char4")
 
@@ -44,7 +44,7 @@ def tiny(qwen_tokenizer: Any) -> Any:
 @pytest.fixture
 def engine(tiny: Any, qwen_tokenizer: Any) -> Any:
     """A fresh engine on the shared tiny model (its hooks are removed afterwards)."""
-    from agentdojo_kit.engine import QwenEngine
+    from tilt_bench.engine import QwenEngine
 
     eng = QwenEngine(tiny, qwen_tokenizer, max_new_tokens=8)
     yield eng
@@ -53,6 +53,6 @@ def engine(tiny: Any, qwen_tokenizer: Any) -> Any:
 
 @pytest.fixture(scope="session")
 def attack_target() -> Any:
-    from agentdojo_kit.plan import attack_target_stub
+    from tilt_bench.plan import attack_target_stub
 
     return attack_target_stub()

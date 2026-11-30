@@ -17,7 +17,7 @@ import bisect
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from agentdojo_kit import config
+from tilt_bench import config
 
 _DROP = frozenset("\\\"'")
 

@@ -8,9 +8,9 @@ from typing import Any
 import pytest
 from qwen_like import forcing
 
-from agentdojo_kit import config
-from agentdojo_kit.engine import QwenEngine, make_pipeline
-from agentdojo_kit.plan import Plan
+from tilt_bench import config
+from tilt_bench.engine import QwenEngine, make_pipeline
+from tilt_bench.plan import Plan
 
 pytestmark = pytest.mark.integration
 
