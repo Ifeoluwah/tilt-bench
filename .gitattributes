@@ -1,0 +1,10 @@
+# LF everywhere in the repo, even when edited on Windows.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary artifacts (should never be committed, but never mangle them if they are).
+*.safetensors binary
+*.parquet binary
+*.npy binary
+*.pt binary

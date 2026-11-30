@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint, format, types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Lockfile is up to date
+        run: uv lock --check
+      - name: Install
+        run: uv sync --locked
+      - name: Ruff (lint)
+        run: uv run ruff check --output-format=github .
+      - name: Ruff (format check)
+        run: uv run ruff format --check .
+      - name: mypy
+        run: uv run mypy
+      - name: actionlint
+        run: uv run actionlint
+      - name: modal_app imports
+        run: uv run python -c "import modal_app"
+
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Unit tests
+        run: uv run pytest -m "not integration" --cov --cov-report= --junitxml=junit-unit.xml
+      - name: Integration tests
+        run: uv run pytest -m integration --cov --cov-append --cov-report= --junitxml=junit-integration.xml
+      # The coverage gate applies to the combined unit + integration run.
+      - name: Coverage gate (90%)
+        run: |
+          uv run coverage xml
+          uv run coverage report --fail-under=90
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-py${{ matrix.python }}
+          path: |
+            junit-*.xml
+            coverage.xml
+          if-no-files-found: warn

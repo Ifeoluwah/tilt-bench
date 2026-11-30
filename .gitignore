@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Tooling caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+junit*.xml
+
+# Local run outputs and model files (live on the Modal volume / Hugging Face)
+runs/
+models/
+*.safetensors
+*.parquet
+
+# Secrets
+.env
+.env.*
