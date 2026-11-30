@@ -12,7 +12,7 @@ dependencies = [
     "pyyaml>=6",
     "numpy>=1.26",
     "torch>=2.5",
-    "transformers>=4.51",
+    "transformers==4.57.6",  # exact: generation must match the Modal image (config.TRANSFORMERS_VERSION)
     "accelerate>=1.0",
     "safetensors>=0.4",
     "pandas>=2.2",

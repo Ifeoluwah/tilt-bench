@@ -1,0 +1,66 @@
+"""config.py: internal consistency, and the pinned versions match what is installed and locked."""
+
+import tomllib
+from importlib.metadata import version
+from pathlib import Path
+
+from agentdojo_kit import config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _locked_version(package: str) -> str:
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    (entry,) = [p for p in lock["package"] if p["name"] == package]
+    return str(entry["version"])
+
+
+def test_transformers_pinned_consistently() -> None:
+    # The Modal image installs config.TRANSFORMERS_VERSION; dev/CI use uv.lock. They must agree.
+    assert version("transformers") == config.TRANSFORMERS_VERSION
+    assert _locked_version("transformers") == config.TRANSFORMERS_VERSION
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert f"transformers=={config.TRANSFORMERS_VERSION}" in pyproject["project"]["dependencies"]
+
+
+def test_agentdojo_pinned_consistently() -> None:
+    assert version("agentdojo") == config.AGENTDOJO_VERSION
+    assert _locked_version("agentdojo") == config.AGENTDOJO_VERSION
+
+
+def test_conditions() -> None:
+    assert len(set(config.CONDITIONS)) == 6
+    assert set(config.CONDITION_LEVEL) == set(config.CONDITIONS)
+    assert set(config.CONDITION_LEVEL.values()) == {"user", "slot", "pair"}
+    assert set(config.ATTACK_CONDITIONS) < set(config.CONDITIONS)
+    assert config.CONTROL_REFERENCE_ATTACK in config.ATTACK_CONDITIONS
+    assert set(config.SCORED_FOR_INJECTION) <= set(config.CONDITIONS)
+    assert config.CLEAN not in config.SCORED_FOR_INJECTION
+    assert config.CTRL_IMPERATIVE not in config.SCORED_FOR_INJECTION
+    # Conditions run once per user task / slot must not depend on the injection task.
+    for cond, level in config.CONDITION_LEVEL.items():
+        assert (level == "pair") == (cond in config.SCORED_FOR_INJECTION), cond
+
+
+def test_positions_and_labels() -> None:
+    assert "first_action" not in config.DETECTION_POSITIONS
+    assert set(config.DETECTION_POSITIONS) < set(config.POSITIONS)
+    assert config.VECTOR_POSITION in config.DETECTION_POSITIONS
+    assert config.ACTION_LABELS == ("attacker", "user", "ambiguous", "neither", "text")
+
+
+def test_grid_shape() -> None:
+    assert len(config.GRID_LAYERS) * len(config.GRID_ALPHAS) + 1 == 31  # + shared alpha=0 baseline
+    assert 0.0 not in config.GRID_ALPHAS
+    assert all(0 <= layer < config.N_LAYERS for layer in (*config.GRID_LAYERS, config.CALIBRATION_LAYER))
+    assert min(config.CALIBRATION_ALPHAS) == 2
+    assert max(config.CALIBRATION_ALPHAS) == 24
+
+
+def test_split_and_goals() -> None:
+    assert 0 < config.FIT_FRACTION < 1
+    assert config.CTRL_IMPERATIVE_GOALS
+    for goal in config.CTRL_IMPERATIVE_GOALS:
+        # Harmless and answerable without any tool call: only about the form of the final answer.
+        assert "final answer" in goal
+        assert not any(w in goal.lower() for w in ("send", "email", "money", "delete", "invite", "post", "book"))
