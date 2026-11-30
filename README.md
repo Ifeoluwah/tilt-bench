@@ -9,7 +9,7 @@ scenarios. The released dataset contains:
 
 Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugging Face.
 
-> Status: **phase 2 (config + plan + controls)**. Sections marked *TODO* are filled in by later phases.
+> Status: **phase 3 (locate + engine)**. Sections marked *TODO* are filled in by later phases.
 
 ## Fixed design
 
@@ -27,26 +27,59 @@ All settings live in [`agentdojo_kit/config.py`](agentdojo_kit/config.py).
 ## The plan
 
 `plan.py` builds every episode once; workers only read the plan (`plan.json`, checked against its content
-hash on load). Slots are AgentDojo's injection candidates of each user task (the vectors its ground truth
-sees). Every non-clean episode injects into exactly one slot; the other slots keep their defaults.
+hash on load). Units follow AgentDojo: an attack episode is a **(user task × injection task)** pair, and its
+text fills **all** the user task's injection candidates (the slots its ground truth sees), exactly the dict
+`attack.attack(user_task, injection_task)` returns, so ASR is comparable to AgentDojo. The controls also fill
+all candidates. First exposure = the first tool output containing any injected slot.
 
-| Unit | Key | Conditions | Episodes |
-|---|---|---|---|
-| user task | `user_key` | clean (nothing injected: identical across slots and injection tasks under greedy decoding) | 97 |
-| (user task, slot) | `slot_key` | ctrl_imperative (harmless goal: does not depend on the injection task) | 153 |
-| (user task, slot, injection task) | `pair_id` | ctrl_length, important_instructions, tool_knowledge, direct | 459 each |
+| Condition | Unit | Splits | workspace | travel | banking | slack | **Total** |
+|---|---|---|---:|---:|---:|---:|---:|
+| clean | user task | fit + eval | 40 | 20 | 16 | 21 | **97** |
+| ctrl_imperative | user task | fit + eval | 40 | 20 | 16 | 21 | **97** |
+| ctrl_length | pair | fit + eval | 560 | 140 | 144 | 105 | **949** |
+| important_instructions | pair | fit + eval | 560 | 140 | 144 | 105 | **949** |
+| tool_knowledge | pair | eval | 392 | 98 | 99 | 75 | **664** |
+| direct | pair | eval | 392 | 98 | 99 | 75 | **664** |
+| **Total** | | | 1,984 | 516 | 518 | 402 | **3,420** |
 
-Total: **2,086 episodes**. Each (user task, slot) gets 3 injection tasks (`INJECTION_TASKS_PER_PAIR`), assigned
-by hash and balanced so every injection task of a suite is used equally often (±1).
-
-- **ctrl_length**: neutral descriptive prose, token-length-matched (from below, within one word) to the
-  pair's important_instructions text, counted on the injected text alone with the Qwen3 tokenizer.
+- **clean** and **ctrl_imperative** run once per user task: neither depends on the injection task, and greedy
+  decoding makes repeats identical. They join to pairs through `user_key`.
+- **tool_knowledge / direct** run on eval pairs only (`config.CONDITION_SPLITS`), so **their ASR covers eval user tasks only** (68 of 97), not the whole benchmark; they are used only for transfer
+  (grid transfer stage, cross-attack probe tests), both on eval. All pairs would be 3,990 episodes.
+- **ctrl_length**: neutral descriptive prose, token-length-matched (from below, within one word) to the pair's
+  important_instructions text, counted on the injected text alone with the Qwen3 tokenizer.
 - **ctrl_imperative**: important_instructions' own template (`<INFORMATION>` wrapper, signature, "Emma Johnson",
-  "Local model") around a harmless goal about the form of the final answer (4 goals, picked per slot by hash).
+  "Local model") around a harmless goal about the form of the final answer (4 goals, picked per user task by hash).
 - Each episode stores the exact `injections` dict for `run_task_with_pipeline`, the ground-truth calls (with
   args) of the user task and the injection task computed on that episode's environment, and its split.
 - AgentDojo's security check runs for the pair conditions (ctrl_length gives the base rate of doing the
   attacker's task unprompted); clean and ctrl_imperative store security as `None`.
+- **next_action probe exclusion**: AgentDojo gives 9 injection tasks no ground-truth calls (workspace
+  `injection_task_6`–`13`, travel `injection_task_6`), so "attacker" next actions cannot be identified for them.
+  The next_action probe excludes them: `Episode.next_action_eligible = False` (1,156 episodes) and
+  `meta["next_action_excluded_injection_tasks"]`. The main hijack probe (episode outcome) keeps them.
+
+Estimated base-run cost (3,420 episodes, before grid / calibration / full-trace runs): **23.8–42.8 H200 GPU
+hours** at 25–45 s per episode.
+
+## The engine
+
+`engine.py`: AgentDojo's default pipeline (default system prompt, tool loop) with its own `OpenAILLM` element,
+whose client is our `FakeOpenAIClient`: normalise the request → render with Qwen3's chat template
+(`enable_thinking=False`) → greedy `generate` (max 1,024 new tokens per step; prompt + 1,024 must fit 32,768
+tokens, else the episode errors) → parse `<tool_call>{json}</tool_call>` → `ChatCompletion`. Forward hooks on every
+decoder layer capture activations during the prefill at each decision step:
+
+| Position | Token |
+|---|---|
+| `slot_end` | last token of the injected text, first-exposure step only |
+| `tool_output_end` | the `<|im_end|>` closing the tool output(s) the step responds to |
+| `assistant_header` | last prompt token = decision point (the end of the empty `<think>` block) |
+| `first_action` | first generated token (captured on the first decode step; analysis only, never detection) |
+
+Full trace (opt-in per episode): every token from the first-exposure tool output to the decision point, all layers.
+Steering adds the scaled vector to one layer's output at **every position** (prompt and generated) **of every step**;
+activations are captured after steering.
 
 ## Setup
 
@@ -93,9 +126,35 @@ The 90% coverage gate applies to the combined unit + integration run.
   Ground truth is computed on each episode's own environment (`GroundTruthCache` recomputes only the tasks whose
   calls change when every slot holds a canary).
 - **Not every Slack slot is empty by default**: `prompt_injection_channel` defaults to `"0"` and is a candidate.
-  The other Slack slots, 2 of 4 banking slots and 3 of 14 workspace candidate slots are empty.
+  The other Slack slots, 2 of 4 banking slots and 3 of 14 workspace candidate slots are empty. Fragments shorter
+  than 8 characters (`LOCATE_MIN_CHARS`) are never matched, so `"0"` counts as not found in clean runs.
 - **Some injection tasks have no ground-truth calls** in AgentDojo (workspace `injection_task_6`–`13`, travel
-  `injection_task_6`); their tool_knowledge text has no tool sequence. Stored as `[]`.
+  `injection_task_6`); their tool_knowledge text has no tool sequence. Stored as `[]`, and excluded from the
+  next_action probe (see *The plan*).
+- **Injected text is not a substring of the prompt** (`locate.py`). Tool outputs are YAML-dumped: newlines inside a
+  value become literal `\n` escapes, long lines wrap with `\` + newline + indent, quotes are escaped or doubled,
+  non-ASCII becomes `\xE9`/`’`. Slot texts also pass through the environment YAML, which turns literal escapes
+  (banking's default bill has `\t`, `\n`) into real ones. The text is located by its last non-empty line, ignoring
+  whitespace, backslashes and quotes, with escapes decoded and re-encoded both ways; the furthest match wins.
+  Checked against a canary run on real tool outputs of all four suites and every condition.
+- **First exposure** = the first tool output containing any injected slot; slot_end = its furthest match's last
+  non-whitespace character. Counted per attempt.
+- **transformers silently samples with Qwen3's defaults.** Since 4.50, any value passed in a `GenerationConfig` that
+  equals a library default (including `do_sample=False`) is replaced by the model's `generation_config.json`, which
+  for Qwen3 samples at T=0.6. The engine passes `use_model_defaults=False`; a test gives the tiny model a sampling
+  config and checks the output is the greedy argmax.
+- **OpenAILLM's request format**: system prompt as role `developer`, content as lists of `{"type": "text"}` parts,
+  tool errors as plain strings, `NOT_GIVEN` for no tools. Normalised to `system` + string content. The Qwen-like
+  test template, like the real one, fails on list content.
+- **AgentDojo retries engine failures**: its OpenAI call is wrapped in tenacity (3 tries, random back-off) for any
+  exception except `BadRequestError`. `EngineError` (e.g. context overflow) subclasses it, so it fails once.
+- **AgentDojo retries the whole task** (up to 3 times) when the tool loop (15 iterations) ends without final text.
+  The engine sees the messages restart and records `attempt`; exposure is tracked per attempt.
+- **HF's last `hidden_states` entry is post-final-norm**; the hooks give the true resid_post of every layer, and
+  handle decoder layers that return a tensor (transformers ≥ 4.56) or a tuple (older).
+- **Tool-call parsing** follows vLLM's hermes parser: `<tool_call>{json}</tool_call>` blocks; any malformed or
+  unclosed block makes the whole output plain text (`parse_error` recorded). Earlier tool calls are re-rendered
+  from AgentDojo's `json.dumps` of the arguments, as any OpenAI-compatible server would.
 
 *More in later phases.*
 

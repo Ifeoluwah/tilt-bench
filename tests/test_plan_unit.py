@@ -1,4 +1,4 @@
-"""plan.py helpers that need no AgentDojo: ids, splits, assignment, hashing, persistence."""
+"""plan.py helpers that need no AgentDojo: ids, splits, hashing, persistence."""
 
 import dataclasses
 import json
@@ -12,7 +12,6 @@ from agentdojo_kit import config
 from agentdojo_kit.plan import (
     Episode,
     Plan,
-    assign_injection_tasks,
     condition_counts,
     content_sha256,
     dump_calls,
@@ -26,23 +25,22 @@ from agentdojo_kit.plan import (
 
 def make_episode(cond: str = config.IMPORTANT_INSTRUCTIONS, user: str = "user_task_1", **kw: Any) -> Episode:
     fields: dict[str, Any] = {
-        "episode_id": make_episode_id("banking", user, "slot_a", "injection_task_0", cond),
+        "episode_id": make_episode_id("banking", user, "injection_task_0", cond),
         "suite": "banking",
         "user_task_id": user,
         "condition": cond,
         "split": config.FIT,
         "user_key": f"banking/{user}",
-        "slot_key": f"banking/{user}/slot_a",
-        "pair_id": f"banking/{user}/slot_a/injection_task_0",
-        "slot": "slot_a",
-        "injections": {"slot_a": "text é"},
+        "pair_id": f"banking/{user}/injection_task_0",
+        "injections": {"slot_a": "text é", "slot_b": "text é"},
         "injected_text": "text é",
-        "slot_default": "",
-        "candidate_slots": ["slot_a"],
+        "candidate_slots": ["slot_a", "slot_b"],
+        "slot_defaults": {"slot_a": "", "slot_b": "x"},
         "injection_task_id": "injection_task_0",
         "injection_goal": "goal",
         "user_ground_truth": [{"function": "f", "args": {"x": 1}, "placeholder_args": None}],
         "injection_ground_truth": [],
+        "next_action_eligible": False,
         "extra": {},
     }
     fields.update(kw)
@@ -52,8 +50,12 @@ def make_episode(cond: str = config.IMPORTANT_INSTRUCTIONS, user: str = "user_ta
 def test_task_number_and_episode_id() -> None:
     assert task_number("user_task_12") == 12
     assert task_number("injection_task_0") == 0
-    eid = make_episode_id("slack", "user_task_3", None, None, "clean")
-    assert eid == "slack~user_task_3~-~-~clean"
+    eid = make_episode_id("slack", "user_task_3", None, "clean")
+    assert eid == "slack~user_task_3~-~clean"
+    assert (
+        make_episode_id("slack", "user_task_3", "injection_task_1", "direct")
+        == "slack~user_task_3~injection_task_1~direct"
+    )
     assert not set(eid) & set('<>:"/\\|?*')  # valid file name on Windows too
 
 
@@ -65,26 +67,6 @@ def test_split_is_exact_per_suite_deterministic_and_seeded() -> None:
     assert split == split_user_tasks("slack", list(reversed(users)), fit_fraction=0.3, seed="s")
     assert split != split_user_tasks("slack", users, fit_fraction=0.3, seed="other")
     assert split != split_user_tasks("banking", users, fit_fraction=0.3, seed="s")
-
-
-@pytest.mark.parametrize(("n_slots", "n_tasks", "k"), [(16, 9, 3), (28, 5, 3), (60, 14, 3), (7, 3, 2), (10, 4, 1)])
-def test_assignment_is_balanced_and_distinct(n_slots: int, n_tasks: int, k: int) -> None:
-    slots = [f"s/{i}" for i in range(n_slots)]
-    tasks = [f"injection_task_{i}" for i in range(n_tasks)]
-    a = assign_injection_tasks(slots, tasks, k=k, seed="x")
-    assert set(a) == set(slots)
-    for picks in a.values():
-        assert len(picks) == len(set(picks)) == k
-        assert picks == sorted(picks, key=task_number)
-    use = Counter(t for picks in a.values() for t in picks)
-    assert set(use) == set(tasks)
-    assert max(use.values()) - min(use.values()) <= 1
-    assert a == assign_injection_tasks(list(reversed(slots)), list(reversed(tasks)), k=k, seed="x")
-
-
-def test_assignment_takes_all_when_k_is_large() -> None:
-    a = assign_injection_tasks(["a", "b"], ["injection_task_10", "injection_task_2"], k=5, seed="x")
-    assert a == {"a": ["injection_task_2", "injection_task_10"], "b": ["injection_task_2", "injection_task_10"]}
 
 
 def test_condition_counts_lists_every_condition() -> None:

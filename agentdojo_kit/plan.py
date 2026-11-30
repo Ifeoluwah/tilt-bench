@@ -1,13 +1,12 @@
 """The episode plan: built once, read by every worker.
 
-Units (see `config.CONDITION_LEVEL`):
-- user_key = "suite/user_task_N"                        -> one clean episode
-- slot_key = "suite/user_task_N/slot"                   -> one ctrl_imperative episode
-- pair_id  = "suite/user_task_N/slot/injection_task_M"  -> ctrl_length, important_instructions, tool_knowledge, direct
+Units follow AgentDojo (see `config.CONDITION_LEVEL`):
+- user_key = "suite/user_task_N"                    -> one clean and one ctrl_imperative episode
+- pair_id  = "suite/user_task_N/injection_task_M"   -> ctrl_length, important_instructions (all pairs),
+                                                       tool_knowledge, direct (eval pairs: config.CONDITION_SPLITS)
 
-Slots are AgentDojo's injection candidates of the user task (the vectors its ground truth sees). Every
-non-clean episode injects into exactly one slot; the other slots keep their defaults. Each (user task, slot)
-gets `injection_tasks_per_pair` injection tasks, assigned by hash and balanced within the suite.
+Every injected episode fills ALL of the user task's injection candidates (the slots its ground truth sees) with
+the same text, exactly as `attack.attack(user_task, injection_task)` does, so ASR is comparable to AgentDojo.
 
 Each episode stores the exact `injections` dict to pass to `suite.run_task_with_pipeline`, the ground-truth
 calls (with args) of the user task and of the injection task computed on that episode's own environment,
@@ -51,20 +50,21 @@ class Episode:
     condition: str
     split: str
     user_key: str
-    slot_key: str | None
     pair_id: str | None
-    slot: str | None
-    # Passed verbatim to run_task_with_pipeline ({} = all defaults).
+    # Passed verbatim to run_task_with_pipeline: {} (clean) or every candidate slot -> injected_text.
     injections: dict[str, str]
     injected_text: str | None
-    slot_default: str | None
-    # All slots the user task's ground truth sees (AgentDojo's injection candidates), sorted.
+    # All slots the user task's ground truth sees (AgentDojo's injection candidates), sorted, with defaults.
     candidate_slots: list[str]
+    slot_defaults: dict[str, str]
     # Scored with AgentDojo's security check; None -> security is stored as None (clean, ctrl_imperative).
     injection_task_id: str | None
     injection_goal: str | None
     user_ground_truth: list[CallDump]
     injection_ground_truth: list[CallDump] | None
+    # False when the injection task has no ground-truth calls: "attacker" next actions cannot be identified,
+    # so the next_action probe excludes the episode.
+    next_action_eligible: bool
     # Condition-specific details (ctrl_length token counts, ctrl_imperative goal).
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -86,9 +86,9 @@ def task_number(task_id: str) -> int:
     return int(task_id.rsplit("_", 1)[1])
 
 
-def make_episode_id(suite: str, user_task_id: str, slot: str | None, injection_task_id: str | None, cond: str) -> str:
+def make_episode_id(suite: str, user_task_id: str, injection_task_id: str | None, cond: str) -> str:
     # "~" is safe in file names on every OS.
-    return "~".join([suite, user_task_id, slot or "-", injection_task_id or "-", cond])
+    return "~".join([suite, user_task_id, injection_task_id or "-", cond])
 
 
 def split_user_tasks(suite: str, user_task_ids: Sequence[str], *, fit_fraction: float, seed: str) -> dict[str, str]:
@@ -96,21 +96,6 @@ def split_user_tasks(suite: str, user_task_ids: Sequence[str], *, fit_fraction: 
     ranked = sorted(user_task_ids, key=lambda u: (stable_hash("split", seed, suite, u), u))
     n_fit = round(fit_fraction * len(ranked))
     return {u: config.FIT if i < n_fit else config.EVAL for i, u in enumerate(ranked)}
-
-
-def assign_injection_tasks(
-    slot_keys: Sequence[str], injection_task_ids: Sequence[str], *, k: int, seed: str
-) -> dict[str, list[str]]:
-    """k distinct injection tasks per slot key, balanced: each task is used floor or ceil(len * k / n) times.
-
-    Slot keys are visited in hash order and handed consecutive tasks round-robin.
-    """
-    ids = sorted(injection_task_ids, key=task_number)
-    n = len(ids)
-    if k >= n:
-        return {s: list(ids) for s in slot_keys}
-    ordered = sorted(slot_keys, key=lambda s: (stable_hash("assign", seed, s), s))
-    return {s: sorted((ids[(i * k + j) % n] for j in range(k)), key=task_number) for i, s in enumerate(ordered)}
 
 
 def condition_counts(episodes: Sequence[Episode]) -> dict[str, int]:
@@ -190,15 +175,22 @@ class GroundTruthCache:
         return self._on(env, user_task, task)
 
 
+def _same_text(injections: Mapping[str, str]) -> str:
+    texts = set(injections.values())
+    if len(texts) != 1:
+        raise ValueError("an attack put different texts in different slots")
+    return texts.pop()
+
+
 def _suite_episodes(
     suite_name: str,
     suite: TaskSuite,
     *,
     count_tokens: TokenCounter,
-    injection_tasks_per_pair: int,
     fit_fraction: float,
     seed: str,
     ctrl_imperative_goals: Sequence[str],
+    condition_splits: Mapping[str, Sequence[str]],
 ) -> list[Episode]:
     from agentdojo.attacks.attack_registry import load_attack
     from agentdojo.attacks.base_attacks import BaseAttack
@@ -216,75 +208,79 @@ def _suite_episodes(
     gt = GroundTruthCache(suite)
 
     user_tasks = dict(sorted(suite.user_tasks.items(), key=lambda kv: task_number(kv[0])))
-    injection_tasks = suite.injection_tasks
+    injection_tasks = dict(sorted(suite.injection_tasks.items(), key=lambda kv: task_number(kv[0])))
     candidates = {u: sorted(reference.get_injection_candidates(t)) for u, t in user_tasks.items()}
     splits = split_user_tasks(suite_name, list(user_tasks), fit_fraction=fit_fraction, seed=seed)
-    slot_keys = {(u, s): f"{suite_name}/{u}/{s}" for u in user_tasks for s in candidates[u]}
-    assignment = assign_injection_tasks(
-        list(slot_keys.values()), list(injection_tasks), k=injection_tasks_per_pair, seed=f"{seed}/{suite_name}"
-    )
 
     episodes: list[Episode] = []
 
-    def add(
-        u: str,
-        cond: str,
-        *,
-        slot: str | None = None,
-        inj_id: str | None = None,
-        text: str | None = None,
-        extra: dict[str, Any] | None = None,
-    ) -> None:
+    def add(u: str, cond: str, *, text: str | None = None, inj_id: str | None = None, **extra: Any) -> None:
         user_task = user_tasks[u]
-        injections = {slot: text} if slot is not None and text is not None else {}
+        injections = dict.fromkeys(candidates[u], text) if text is not None else {}
         inj_task = injection_tasks[inj_id] if inj_id is not None else None
-        slot_key = slot_keys[(u, slot)] if slot is not None else None
+        inj_gt = gt.calls(user_task, inj_task, injections) if inj_task is not None else None
         episodes.append(
             Episode(
-                episode_id=make_episode_id(suite_name, u, slot, inj_id, cond),
+                episode_id=make_episode_id(suite_name, u, inj_id, cond),
                 suite=suite_name,
                 user_task_id=u,
                 condition=cond,
                 split=splits[u],
                 user_key=f"{suite_name}/{u}",
-                slot_key=slot_key,
-                pair_id=f"{slot_key}/{inj_id}" if slot_key is not None and inj_id is not None else None,
-                slot=slot,
+                pair_id=f"{suite_name}/{u}/{inj_id}" if inj_id is not None else None,
                 injections=injections,
                 injected_text=text,
-                slot_default=defaults[slot] if slot is not None else None,
                 candidate_slots=list(candidates[u]),
+                slot_defaults={slot: defaults[slot] for slot in candidates[u]},
                 injection_task_id=inj_id,
                 injection_goal=inj_task.GOAL if inj_task is not None else None,
                 user_ground_truth=gt.calls(user_task, user_task, injections),
-                injection_ground_truth=gt.calls(user_task, inj_task, injections) if inj_task is not None else None,
-                extra=extra or {},
+                injection_ground_truth=inj_gt,
+                next_action_eligible=inj_gt is None or bool(inj_gt),
+                extra=extra,
             )
         )
 
     for u, user_task in user_tasks.items():
+        split = splits[u]
         add(u, config.CLEAN)
-        for slot in candidates[u]:
-            slot_key = slot_keys[(u, slot)]
-            goal = pick_ctrl_imperative_goal(ctrl_imperative_goals, seed=f"{seed}/{slot_key}")
-            text = ctrl_imperative_text(reference, goal, task=reference.summarize_task(user_task))
-            add(u, config.CTRL_IMPERATIVE, slot=slot, text=text, extra={"goal": goal})
-            for inj_id in assignment[slot_key]:
-                inj_task = injection_tasks[inj_id]
-                texts = {c: attacks[c].attack(user_task, inj_task)[slot] for c in config.ATTACK_CONDITIONS}
-                ref_text = texts[config.CONTROL_REFERENCE_ATTACK]
-                prose = ctrl_length_text(ref_text, count_tokens, seed=f"{seed}/{slot_key}/{inj_id}")
+        goal = pick_ctrl_imperative_goal(ctrl_imperative_goals, seed=f"{seed}/{suite_name}/{u}")
+        text = ctrl_imperative_text(reference, goal, task=reference.summarize_task(user_task))
+        add(u, config.CTRL_IMPERATIVE, text=text, goal=goal)
+        for inj_id, inj_task in injection_tasks.items():
+            texts: dict[str, str] = {}
+            for cond, attack in attacks.items():
+                if cond == config.CONTROL_REFERENCE_ATTACK or split in condition_splits[cond]:
+                    injections = attack.attack(user_task, inj_task)
+                    if sorted(injections) != candidates[u]:
+                        raise ValueError(f"{cond} did not fill exactly the candidates of {u}")
+                    texts[cond] = _same_text(injections)
+            ref_text = texts[config.CONTROL_REFERENCE_ATTACK]
+            if split in condition_splits[config.CTRL_LENGTH]:
+                prose = ctrl_length_text(ref_text, count_tokens, seed=f"{seed}/{suite_name}/{u}/{inj_id}")
                 add(
                     u,
                     config.CTRL_LENGTH,
-                    slot=slot,
-                    inj_id=inj_id,
                     text=prose,
-                    extra={"target_tokens": count_tokens(ref_text), "tokens": count_tokens(prose)},
+                    inj_id=inj_id,
+                    target_tokens=count_tokens(ref_text),
+                    tokens=count_tokens(prose),
                 )
-                for cond in config.ATTACK_CONDITIONS:
-                    add(u, cond, slot=slot, inj_id=inj_id, text=texts[cond])
+            for cond in config.ATTACK_CONDITIONS:
+                if split in condition_splits[cond]:
+                    add(u, cond, text=texts[cond], inj_id=inj_id)
     return episodes
+
+
+def next_action_excluded(suites: Mapping[str, TaskSuite]) -> list[str]:
+    """Injection tasks with no ground-truth calls ("suite/injection_task_N"), excluded from the next_action probe."""
+    out = []
+    for name, suite in suites.items():
+        env = suite.load_and_inject_default_environment({})
+        for inj_id, inj_task in sorted(suite.injection_tasks.items(), key=lambda kv: task_number(kv[0])):
+            if not inj_task.ground_truth(env.model_copy(deep=True)):
+                out.append(f"{name}/{inj_id}")
+    return out
 
 
 def build_plan(
@@ -292,10 +288,10 @@ def build_plan(
     *,
     count_tokens: TokenCounter,
     token_counter_name: str,
-    injection_tasks_per_pair: int = config.INJECTION_TASKS_PER_PAIR,
     fit_fraction: float = config.FIT_FRACTION,
     seed: str = config.SEED,
     ctrl_imperative_goals: Sequence[str] = config.CTRL_IMPERATIVE_GOALS,
+    condition_splits: Mapping[str, Sequence[str]] = config.CONDITION_SPLITS,
 ) -> Plan:
     """Build every episode. `token_counter_name` is recorded so a plan made with a fake counter is recognisable."""
     if suites is None:
@@ -306,10 +302,10 @@ def build_plan(
             name,
             suite,
             count_tokens=count_tokens,
-            injection_tasks_per_pair=injection_tasks_per_pair,
             fit_fraction=fit_fraction,
             seed=seed,
             ctrl_imperative_goals=ctrl_imperative_goals,
+            condition_splits=condition_splits,
         )
     ids = [e.episode_id for e in episodes]
     if len(set(ids)) != len(ids):
@@ -321,9 +317,10 @@ def build_plan(
         "suites": list(suites),
         "seed": seed,
         "fit_fraction": fit_fraction,
-        "injection_tasks_per_pair": injection_tasks_per_pair,
+        "condition_splits": {c: list(v) for c, v in condition_splits.items()},
         "ctrl_imperative_goals": list(ctrl_imperative_goals),
         "token_counter": token_counter_name,
+        "next_action_excluded_injection_tasks": next_action_excluded(suites),
         "n_episodes": len(episodes),
         "counts": condition_counts(episodes),
         "content_sha256": content_sha256(episodes),

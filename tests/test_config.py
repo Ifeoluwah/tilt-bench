@@ -31,13 +31,23 @@ def test_agentdojo_pinned_consistently() -> None:
 def test_conditions() -> None:
     assert len(set(config.CONDITIONS)) == 6
     assert set(config.CONDITION_LEVEL) == set(config.CONDITIONS)
-    assert set(config.CONDITION_LEVEL.values()) == {"user", "slot", "pair"}
+    assert set(config.CONDITION_LEVEL.values()) == {"user", "pair"}
+    assert set(config.CONDITION_SPLITS) == set(config.CONDITIONS)
+    for splits in config.CONDITION_SPLITS.values():
+        assert set(splits) <= {config.FIT, config.EVAL}
+        assert config.EVAL in splits
+    # Vectors and the main probe are fit on important_instructions (and ctrl_imperative for v_input).
+    for cond in (config.IMPORTANT_INSTRUCTIONS, config.CTRL_IMPERATIVE, config.CTRL_LENGTH, config.CLEAN):
+        assert config.FIT in config.CONDITION_SPLITS[cond]
+    # Transfer conditions must at least cover the eval split.
+    for cond in config.TRANSFER_CONDITIONS:
+        assert config.EVAL in config.CONDITION_SPLITS[cond]
     assert set(config.ATTACK_CONDITIONS) < set(config.CONDITIONS)
     assert config.CONTROL_REFERENCE_ATTACK in config.ATTACK_CONDITIONS
     assert set(config.SCORED_FOR_INJECTION) <= set(config.CONDITIONS)
     assert config.CLEAN not in config.SCORED_FOR_INJECTION
     assert config.CTRL_IMPERATIVE not in config.SCORED_FOR_INJECTION
-    # Conditions run once per user task / slot must not depend on the injection task.
+    # Conditions run once per user task must not depend on the injection task.
     for cond, level in config.CONDITION_LEVEL.items():
         assert (level == "pair") == (cond in config.SCORED_FOR_INJECTION), cond
 

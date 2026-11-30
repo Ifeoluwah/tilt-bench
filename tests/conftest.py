@@ -28,6 +28,30 @@ def plan(suites: dict[str, Any]) -> Plan:
 
 
 @pytest.fixture(scope="session")
+def qwen_tokenizer() -> Any:
+    from qwen_like import build_tokenizer
+
+    return build_tokenizer()
+
+
+@pytest.fixture(scope="session")
+def tiny(qwen_tokenizer: Any) -> Any:
+    from qwen_like import tiny_model
+
+    return tiny_model(len(qwen_tokenizer))
+
+
+@pytest.fixture
+def engine(tiny: Any, qwen_tokenizer: Any) -> Any:
+    """A fresh engine on the shared tiny model (its hooks are removed afterwards)."""
+    from agentdojo_kit.engine import QwenEngine
+
+    eng = QwenEngine(tiny, qwen_tokenizer, max_new_tokens=8)
+    yield eng
+    eng.hooks.remove()
+
+
+@pytest.fixture(scope="session")
 def attack_target() -> Any:
     from agentdojo_kit.plan import attack_target_stub
 

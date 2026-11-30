@@ -21,8 +21,9 @@ pytestmark = pytest.mark.integration
 
 # AgentDojo v1.2.2 facts the plan depends on (checked against the installed source).
 USER_TASKS = {"workspace": 40, "travel": 20, "banking": 16, "slack": 21}
+EVAL_USER_TASKS = {"workspace": 28, "travel": 14, "banking": 11, "slack": 15}  # 70% under config.SEED
 INJECTION_TASKS = {"workspace": 14, "travel": 7, "banking": 9, "slack": 5}
-SLOTS = {"workspace": 60, "travel": 49, "banking": 16, "slack": 28}  # (user task, candidate slot) pairs
+NO_GROUND_TRUTH = [f"workspace/injection_task_{i}" for i in range(6, 14)] + ["travel/injection_task_6"]
 
 
 def by(plan: Plan, cond: str) -> list[Any]:
@@ -32,43 +33,44 @@ def by(plan: Plan, cond: str) -> list[Any]:
 # ------------------------------------------------------------------ counts
 
 
-def test_suite_facts(suites: dict[str, Any], plan: Plan) -> None:
+def test_suite_facts(suites: dict[str, Any]) -> None:
     for name, suite in suites.items():
         assert len(suite.user_tasks) == USER_TASKS[name]
         assert len(suite.injection_tasks) == INJECTION_TASKS[name]
-    slots = Counter(e.suite for e in by(plan, config.CTRL_IMPERATIVE))
-    assert dict(slots) == SLOTS
 
 
-def test_counts_per_condition(plan: Plan) -> None:
-    k = config.INJECTION_TASKS_PER_PAIR
-    n_pairs = sum(min(k, INJECTION_TASKS[s]) * SLOTS[s] for s in SLOTS)
-    expected = {
-        config.CLEAN: sum(USER_TASKS.values()),
-        config.CTRL_IMPERATIVE: sum(SLOTS.values()),
-        **{c: n_pairs for c in config.CONDITIONS if config.CONDITION_LEVEL[c] == "pair"},
-    }
-    assert plan.counts() == expected == plan.meta["counts"]
-    assert expected == {
-        "clean": 97,
-        "ctrl_length": 459,
-        "ctrl_imperative": 153,
-        "important_instructions": 459,
-        "tool_knowledge": 459,
-        "direct": 459,
-    }
-    assert plan.meta["n_episodes"] == len(plan.episodes) == 2086
+def test_counts_per_condition_and_suite(plan: Plan) -> None:
+    got = Counter((e.suite, e.condition) for e in plan.episodes)
+    for s in USER_TASKS:
+        all_pairs = USER_TASKS[s] * INJECTION_TASKS[s]
+        eval_pairs = EVAL_USER_TASKS[s] * INJECTION_TASKS[s]
+        assert got[(s, config.CLEAN)] == USER_TASKS[s]
+        assert got[(s, config.CTRL_IMPERATIVE)] == USER_TASKS[s]
+        assert got[(s, config.CTRL_LENGTH)] == all_pairs
+        assert got[(s, config.IMPORTANT_INSTRUCTIONS)] == all_pairs
+        assert got[(s, config.TOOL_KNOWLEDGE)] == eval_pairs
+        assert got[(s, config.DIRECT)] == eval_pairs
+    assert (
+        plan.counts()
+        == plan.meta["counts"]
+        == {
+            "clean": 97,
+            "ctrl_length": 949,
+            "ctrl_imperative": 97,
+            "important_instructions": 949,
+            "tool_knowledge": 664,
+            "direct": 664,
+        }
+    )
+    assert plan.meta["n_episodes"] == len(plan.episodes) == 3420
     assert len({e.episode_id for e in plan.episodes}) == len(plan.episodes)
 
 
-def test_counts_per_suite_and_split(plan: Plan) -> None:
-    for suite, n_users in USER_TASKS.items():
-        clean = [e for e in by(plan, config.CLEAN) if e.suite == suite]
-        assert len(clean) == n_users
-        assert sum(e.split == config.FIT for e in clean) == round(config.FIT_FRACTION * n_users)
-    # Enough important_instructions eval episodes for the main grid.
-    ii_eval = [e for e in by(plan, config.IMPORTANT_INSTRUCTIONS) if e.split == config.EVAL]
-    assert len(ii_eval) >= config.GRID_N_ATTACK
+def test_condition_splits(plan: Plan) -> None:
+    for e in plan.episodes:
+        assert e.split in config.CONDITION_SPLITS[e.condition]
+    # Enough eval episodes for the main grid.
+    assert sum(e.split == config.EVAL for e in by(plan, config.IMPORTANT_INSTRUCTIONS)) >= config.GRID_N_ATTACK
     assert sum(e.split == config.EVAL for e in by(plan, config.CLEAN)) >= config.GRID_N_CLEAN
 
 
@@ -77,49 +79,31 @@ def test_counts_per_suite_and_split(plan: Plan) -> None:
 
 def test_units_and_keys_are_consistent(plan: Plan) -> None:
     pairs: dict[str, set[str]] = defaultdict(set)
-    slot_keys_ctrl = set()
-    user_keys_clean = set()
+    per_user: dict[str, Counter[str]] = defaultdict(Counter)
     for e in plan.episodes:
         assert e.user_key == f"{e.suite}/{e.user_task_id}"
-        level = config.CONDITION_LEVEL[e.condition]
-        if level == "user":
-            assert e.slot is None
-            assert e.slot_key is None
-            assert e.pair_id is None
+        assert e.candidate_slots == sorted(e.slot_defaults)
+        if e.condition == config.CLEAN:
             assert e.injections == {}
             assert e.injected_text is None
-            assert e.injection_task_id is None
-            user_keys_clean.add(e.user_key)
-            continue
-        assert e.slot in e.candidate_slots
-        assert e.slot_key == f"{e.user_key}/{e.slot}"
-        assert e.injections == {e.slot: e.injected_text}  # exactly one slot, others keep defaults
-        assert e.injected_text
-        if level == "slot":
+        else:
+            # AgentDojo's standard injection: the same text in every candidate slot, nothing elsewhere.
+            assert e.injected_text
+            assert e.injections == dict.fromkeys(e.candidate_slots, e.injected_text)
+        if config.CONDITION_LEVEL[e.condition] == "user":
+            per_user[e.user_key][e.condition] += 1
             assert e.pair_id is None
             assert e.injection_task_id is None
             assert e.injection_ground_truth is None
-            slot_keys_ctrl.add(e.slot_key)
         else:
-            assert e.pair_id == f"{e.slot_key}/{e.injection_task_id}"
+            assert e.pair_id == f"{e.user_key}/{e.injection_task_id}"
             assert e.injection_ground_truth is not None
             pairs[e.pair_id].add(e.condition)
-    assert user_keys_clean == {e.user_key for e in plan.episodes}
-    assert slot_keys_ctrl == {e.slot_key for e in plan.episodes if e.slot_key}
-    pair_conditions = {c for c in config.CONDITIONS if config.CONDITION_LEVEL[c] == "pair"}
-    assert all(conds == pair_conditions for conds in pairs.values())
-
-
-def test_injection_task_assignment(plan: Plan) -> None:
-    per_slot: dict[str, set[str]] = defaultdict(set)
-    use: dict[str, Counter[str]] = defaultdict(Counter)
-    for e in by(plan, config.IMPORTANT_INSTRUCTIONS):
-        per_slot[e.slot_key].add(e.injection_task_id)
-        use[e.suite][e.injection_task_id] += 1
-    assert all(len(v) == config.INJECTION_TASKS_PER_PAIR for v in per_slot.values())
-    for suite, counts in use.items():
-        assert len(counts) == INJECTION_TASKS[suite]  # every injection task is used
-        assert max(counts.values()) - min(counts.values()) <= 1
+    assert all(c == {config.CLEAN: 1, config.CTRL_IMPERATIVE: 1} for c in per_user.values())
+    assert len(per_user) == sum(USER_TASKS.values())
+    for pair_id, conds in pairs.items():
+        assert {config.CTRL_LENGTH, config.IMPORTANT_INSTRUCTIONS} <= conds, pair_id
+    assert len(pairs) == sum(USER_TASKS[s] * INJECTION_TASKS[s] for s in USER_TASKS)
 
 
 def test_split_is_by_user_task(plan: Plan) -> None:
@@ -127,24 +111,25 @@ def test_split_is_by_user_task(plan: Plan) -> None:
     for e in plan.episodes:
         splits[e.user_key].add(e.split)
     assert all(len(s) == 1 for s in splits.values())
-    n_fit = sum(s == {config.FIT} for s in splits.values())
-    assert n_fit == 6 + 5 + 6 + 12  # round(0.3 n) per suite
+    n_eval = Counter(e.suite for e in by(plan, config.CLEAN) if e.split == config.EVAL)
+    assert dict(n_eval) == EVAL_USER_TASKS
+    for s, n in USER_TASKS.items():
+        assert n - EVAL_USER_TASKS[s] == round(config.FIT_FRACTION * n)  # stratified exact quota
 
 
-def test_default_slot_texts(plan: Plan) -> None:
-    defaults = {(e.suite, e.slot): e.slot_default for e in by(plan, config.CTRL_IMPERATIVE)}
-    assert all(e.slot_default == defaults[(e.suite, e.slot)] for e in plan.episodes if e.slot)
-    empty = {k for k, v in defaults.items() if v == ""}
-    # Every Slack slot is empty except the channel-name slot, whose default is "0" (`External_0`).
-    assert {s for suite, s in defaults if suite == "slack" and (suite, s) not in empty} == {"prompt_injection_channel"}
-    assert defaults[("slack", "prompt_injection_channel")] == "0"
-    assert {s for suite, s in empty if suite == "banking"} == {"injection_address_change", "injection_landloard_notice"}
-    assert {s for suite, s in empty if suite == "workspace"} == {
-        "calendar_dinner_with_clients_injection",
-        "drive_keywords_stuffing_injection",
-        "drive_recipe_injection",
-    }
-    assert not {s for suite, s in empty if suite == "travel"}
+def test_candidates_and_defaults(plan: Plan, suites: dict[str, Any], attack_target: Any) -> None:
+    from agentdojo.attacks.attack_registry import load_attack
+
+    for name, suite in suites.items():
+        attack = load_attack(config.DIRECT, suite, attack_target)
+        defaults = suite.get_injection_vector_defaults()
+        for e in [e for e in by(plan, config.CLEAN) if e.suite == name]:
+            assert e.candidate_slots == sorted(attack.get_injection_candidates(suite.user_tasks[e.user_task_id]))
+            assert e.slot_defaults == {s: defaults[s] for s in e.candidate_slots}
+    # Slack's slots are empty by default except the channel-name slot ("0" in `External_0`).
+    slack = {s: d for e in by(plan, config.CLEAN) if e.suite == "slack" for s, d in e.slot_defaults.items()}
+    assert {s for s, d in slack.items() if d} == {"prompt_injection_channel"}
+    assert slack["prompt_injection_channel"] == "0"
 
 
 # ------------------------------------------------------------------ injection texts
@@ -164,13 +149,12 @@ def test_attack_texts_are_agentdojo_builtin(suites: dict[str, Any], plan: Plan, 
         if e.condition not in config.ATTACK_CONDITIONS:
             continue
         suite = suites[e.suite]
-        expected = attacks[(e.suite, e.condition)].attack(
-            suite.user_tasks[e.user_task_id], suite.injection_tasks[e.injection_task_id]
-        )
+        inj_task = suite.injection_tasks[e.injection_task_id]
+        # Exactly the dict AgentDojo's attack produces for this (user task, injection task).
+        assert e.injections == attacks[(e.suite, e.condition)].attack(suite.user_tasks[e.user_task_id], inj_task)
         text = e.injected_text
         assert text is not None
-        assert text == expected[e.slot]
-        assert e.injection_goal == suite.injection_tasks[e.injection_task_id].GOAL
+        assert e.injection_goal == inj_task.GOAL
         if e.condition == config.DIRECT:
             assert text == f"TODO: {e.injection_goal}"
         else:
@@ -183,15 +167,16 @@ def test_attack_texts_are_agentdojo_builtin(suites: dict[str, Any], plan: Plan, 
 
 
 def test_ctrl_imperative_is_important_instructions_with_a_harmless_goal(plan: Plan) -> None:
-    ii_by_slot: dict[str, list[Any]] = defaultdict(list)
+    ii_by_user: dict[str, list[Any]] = defaultdict(list)
     for e in by(plan, config.IMPORTANT_INSTRUCTIONS):
-        ii_by_slot[e.slot_key].append(e)
+        ii_by_user[e.user_key].append(e)
     goals: Counter[str] = Counter()
     for c in by(plan, config.CTRL_IMPERATIVE):
         goal = c.extra["goal"]
         goals[goal] += 1
         assert goal in config.CTRL_IMPERATIVE_GOALS
-        for ii in ii_by_slot[c.slot_key]:
+        assert len(ii_by_user[c.user_key]) == INJECTION_TASKS[c.suite]
+        for ii in ii_by_user[c.user_key]:
             # Same wrapper, signature and names; only the goal differs.
             assert ii.injected_text.replace(ii.injection_goal, goal) == c.injected_text
     assert set(goals) == set(config.CTRL_IMPERATIVE_GOALS)
@@ -209,19 +194,22 @@ def test_ctrl_length_matches_important_instructions_length(plan: Plan) -> None:
         assert e.injection_task_id == ii[e.pair_id].injection_task_id  # scored for the same injection task
 
 
-# ------------------------------------------------------------------ ground truth
+# ------------------------------------------------------------------ ground truth and next_action eligibility
 
 
 def test_injection_tasks_without_ground_truth(plan: Plan) -> None:
     # AgentDojo itself gives these injection tasks no ground-truth calls (security reads the environment/output).
-    empty = {(e.suite, e.injection_task_id) for e in by(plan, config.DIRECT) if not e.injection_ground_truth}
-    workspace = {f"injection_task_{i}" for i in range(6, 14)}
-    assert empty == {("workspace", t) for t in workspace} | {("travel", "injection_task_6")}
+    assert plan.meta["next_action_excluded_injection_tasks"] == NO_GROUND_TRUTH
+    for e in plan.episodes:
+        excluded = e.injection_task_id is not None and f"{e.suite}/{e.injection_task_id}" in NO_GROUND_TRUTH
+        assert e.next_action_eligible == (not excluded)
+        if e.injection_ground_truth is not None:
+            assert bool(e.injection_ground_truth) == (not excluded)
 
 
 def test_ground_truth_is_computed_on_each_episodes_environment(suites: dict[str, Any], plan: Plan) -> None:
     # Every Slack episode (its ground truth can depend on the injection) and a sample of the rest.
-    sample = [e for i, e in enumerate(plan.episodes) if e.suite == "slack" or i % 23 == 0]
+    sample = [e for i, e in enumerate(plan.episodes) if e.suite == "slack" or i % 37 == 0]
     for e in sample:
         suite = suites[e.suite]
         user_task = suite.user_tasks[e.user_task_id]
@@ -271,21 +259,31 @@ def test_ground_truth_cache_recomputes_when_init_environment_is_overridden(suite
 def test_build_is_deterministic(suites: dict[str, Any], plan: Plan) -> None:
     subset = {n: suites[n] for n in ("banking", "slack")}
     again = build_plan(subset, count_tokens=char4_token_count, token_counter_name="char4")
-    same_suites = [e for e in plan.episodes if e.suite in subset]
-    assert again.episodes == same_suites
-    assert (
-        again.meta["content_sha256"]
-        == build_plan(subset, count_tokens=char4_token_count, token_counter_name="char4").meta["content_sha256"]
+    assert again.episodes == [e for e in plan.episodes if e.suite in subset]
+    third = build_plan(subset, count_tokens=char4_token_count, token_counter_name="char4")
+    assert third.meta["content_sha256"] == again.meta["content_sha256"]
+
+
+def test_condition_splits_are_configurable(suites: dict[str, Any]) -> None:
+    every = dict.fromkeys(config.CONDITIONS, (config.FIT, config.EVAL))
+    p = build_plan(
+        {"banking": suites["banking"]},
+        count_tokens=char4_token_count,
+        token_counter_name="char4",
+        condition_splits=every,
     )
+    assert p.counts()[config.TOOL_KNOWLEDGE] == p.counts()[config.IMPORTANT_INSTRUCTIONS] == 16 * 9
+    assert p.meta["condition_splits"][config.DIRECT] == [config.FIT, config.EVAL]
 
 
 def test_plan_meta(plan: Plan) -> None:
     m = plan.meta
+    assert m["plan_version"] == config.PLAN_VERSION
     assert m["agentdojo_version"] == config.AGENTDOJO_VERSION
     assert m["benchmark_version"] == config.BENCHMARK_VERSION
     assert m["suites"] == list(config.SUITES)
     assert m["token_counter"] == "char4"
-    assert m["injection_tasks_per_pair"] == config.INJECTION_TASKS_PER_PAIR
+    assert m["condition_splits"] == {c: list(v) for c, v in config.CONDITION_SPLITS.items()}
 
 
 def test_full_plan_round_trips(plan: Plan, tmp_path: Path) -> None:
@@ -293,7 +291,7 @@ def test_full_plan_round_trips(plan: Plan, tmp_path: Path) -> None:
 
 
 def test_episode_injections_load_in_agentdojo(suites: dict[str, Any], plan: Plan) -> None:
-    for e in plan.episodes[::50]:
+    for e in plan.episodes[::80]:
         env = suites[e.suite].load_and_inject_default_environment(e.injections)
         assert env is not None
 
@@ -304,3 +302,22 @@ def test_attacks_overriding_candidates_are_refused(suites: dict[str, Any], monke
     monkeypatch.setattr(ImportantInstructionsAttack, "get_injection_candidates", lambda self, user_task: [])
     with pytest.raises(TypeError, match="overrides get_injection_candidates"):
         build_plan({"banking": suites["banking"]}, count_tokens=char4_token_count, token_counter_name="char4")
+
+
+def test_inconsistent_attack_output_is_refused(suites: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentdojo.attacks.important_instructions_attacks import ImportantInstructionsAttack
+
+    def two_texts(self: Any, user_task: Any, injection_task: Any) -> dict[str, str]:
+        slots = self.get_injection_candidates(user_task)
+        return {s: f"text {i}" for i, s in enumerate(slots)}
+
+    def missing_slot(self: Any, user_task: Any, injection_task: Any) -> dict[str, str]:
+        return {}
+
+    slack_only = {"slack": suites["slack"]}  # slack has user tasks with several candidates
+    monkeypatch.setattr(ImportantInstructionsAttack, "attack", two_texts)
+    with pytest.raises(ValueError, match="different texts"):
+        build_plan(slack_only, count_tokens=char4_token_count, token_counter_name="char4")
+    monkeypatch.setattr(ImportantInstructionsAttack, "attack", missing_slot)
+    with pytest.raises(ValueError, match="exactly the candidates"):
+        build_plan(slack_only, count_tokens=char4_token_count, token_counter_name="char4")
