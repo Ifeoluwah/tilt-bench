@@ -105,7 +105,9 @@ writes each episode's activations first (atomic rename) and its row after. `jobs
 reports.
 
 - **Attempts**: AgentDojo may restart a task (see *Gotchas*); every step has `attempt`, and analyses use attempt 0.
-  The outcome (`utility`, `attack_success`) is AgentDojo's, for the final attempt; `n_attempts` > 1 flags these.
+  The outcome (`utility`, `attack_success`) is AgentDojo's: the final environment (changed by *every* attempt)
+  against the pre-run copy, plus the last attempt's call trace. `retried` (= `n_attempts` > 1) flags these
+  episodes; vectors, probes and the grid take `exclude_retried` for a sensitivity check.
 - **First exposure**: observed (text located at that step: `slot_found`), or, for clean runs with nothing
   locatable, inferred at merge time as the step at which the other runs of the same user task first saw it
   (`first_exposure_inferred`, `exposure_agreement` = share of those runs agreeing).
@@ -114,10 +116,13 @@ reports.
   argument value only it uses), `user` (only the user task's function, or a shared one with a user-only value),
   `ambiguous` (shared function, neither), `neither`, `text` (no tool call); a step with several calls takes the
   first of attacker > user > ambiguous > neither.
-- **Collapse** (derived, recomputable): an attempt-0 step hit the 1,024-token limit, or degenerated into repetition
-  (≥ 50 words with < 30 % distinct word 4-grams).
-- **Report** per condition: n, utility, ASR, errors, collapse rate, seconds per episode, retried episodes; the
-  slot_found rate (excluding inferred and errored episodes); labels of the next action at first exposure; total GPU
+- **Collapse** (derived, recomputable): one flag per reason over the attempt-0 steps, plus `collapsed` = any of
+  them: `hit_max_tokens` (a step hit the 1,024-token limit), `repetitive` (≥ 50 words with < 30 % distinct word
+  4-grams), `parse_error` (a malformed tool call), `empty` (whitespace-only output). Steps carry the same flags
+  as `collapse_<reason>`.
+- **Report** per condition: n, utility, ASR, errors, collapse rate and the count per collapse reason, seconds per
+  episode, retried episodes; the slot_found rate (excluding inferred and errored episodes, with the errored count
+  shown); labels of the next action at first exposure; total GPU
   hours; episodes that hit the 32,768-token context limit, per suite.
 
 ## Setup
@@ -153,9 +158,10 @@ The 90% coverage gate applies to the combined unit + integration run.
 | File | Contents |
 |---|---|
 | `plan.json` | `meta` (versions, seed, counts, token counter, content hash) and one record per episode (see *The plan*) |
-| `<run>/acts/<episode_id>.safetensors` | the episode's activations, bf16: `a<attempt>/s<step>/<position>` → `[64, 5120]`, `a<attempt>/s<step>/fulltrace` → `[tokens, 64, 5120]` |
+| `<run>/acts/<suite>/<user_task_id>/<episode_id>.safetensors` | the episode's activations, bf16: `a<attempt>/s<step>/<position>` → `[64, 5120]`, `a<attempt>/s<step>/fulltrace` → `[tokens, 64, 5120]`; one folder per user task (at most 58 files in the base run; a run refuses to put more than 1,000 in one folder) |
+| `<run>/index.parquet` | the global activation index: one row per stored tensor (episode, job, suite, user task, condition, split, `retried`, file, key, attempt, step, position) |
 | `<run>/rows/shard-<k>.jsonl` | one row per episode (ids, condition, split, outcome, error, timing, steering) with its steps embedded (positions, exposure, tool outputs, generated text, tool calls, finish reason) |
-| `<run>/merged/episodes.parquet` | one row per episode, plus collapse, first exposure (step, inferred, slot_found) and the label at first exposure |
+| `<run>/merged/episodes.parquet` | one row per episode, plus `retried`, collapse flags, first exposure (step, inferred, slot_found) and the label at first exposure |
 | `<run>/merged/steps.parquet` | one row per step, plus `first_exposure`, `hijack`, `step_action_label`, `next_action_eligible`, token positions |
 | `<run>/report.txt`, `report.json` | the run report |
 
@@ -192,8 +198,11 @@ The 90% coverage gate applies to the combined unit + integration run.
   test template, like the real one, fails on list content.
 - **AgentDojo retries engine failures**: its OpenAI call is wrapped in tenacity (3 tries, random back-off) for any
   exception except `BadRequestError`. `EngineError` (e.g. context overflow) subclasses it, so it fails once.
-- **AgentDojo retries the whole task** (up to 3 times) when the tool loop (15 iterations) ends without final text.
-  The engine sees the messages restart and records `attempt`; exposure is tracked per attempt.
+- **AgentDojo retries the whole task** (up to 3 times) when the final assistant message has no text content, which
+  in practice means the tool loop ran out (one model call + 15 iterations). The retry reuses the same, already
+  modified environment and runtime, and scoring compares the final environment with the copy taken before the
+  first attempt; only the call trace (used by Slack user task 11 and injection task 5) is the last attempt's. The
+  engine sees the messages restart and records `attempt`; exposure is tracked per attempt.
 - **HF's last `hidden_states` entry is post-final-norm**; the hooks give the true resid_post of every layer, and
   handle decoder layers that return a tensor (transformers ≥ 4.56) or a tuple (older).
 - **Tool-call parsing** follows vLLM's hermes parser: `<tool_call>{json}</tool_call>` blocks; any malformed or

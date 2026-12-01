@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pytest
 from standin import StandInEngine, obeys
 
@@ -103,6 +104,15 @@ def test_activations_are_stored_per_step(run: dict[str, Any]) -> None:
     assert f"a0/s{fe['step']}/slot_end" in acts
     assert f"a0/s{fe['step']}/fulltrace" in acts  # full trace requested for this episode
     assert acts[f"a0/s{fe['step']}/assistant_header"].shape == (4, 8)
+    assert row["acts_file"] == f"acts/{e.suite}/{e.user_task_id}/{e.episode_id}.safetensors"
+
+
+def test_retried_flag(run: dict[str, Any]) -> None:
+    ep = run["ep"]
+    assert (ep["retried"] == (ep["n_attempts"] > 1)).all()
+    for row in run["store"].iter_rows():
+        assert row["retried"] == (row["n_attempts"] > 1)
+    assert sum(c["retried"] for c in run["report"]["per_condition"]) == int(ep["retried"].sum())
 
 
 def test_context_overflow_is_recorded_and_reported(run: dict[str, Any]) -> None:
@@ -165,7 +175,11 @@ def test_report_text(run: dict[str, Any]) -> None:
     text = run["report"]["text"]
     for cond in config.CONDITIONS:
         assert cond in text
-    assert "slot_found rate (excluding inferred): 1.000" in text
+    assert "slot_found rate (excluding inferred): 1.000 of " in text
+    ep = run["ep"]
+    errored = ep["error"].notna() & ep["has_needles"] & ~ep["first_exposure_inferred"]
+    assert 0 < errored.sum() < 2  # the Slack clean run that overflowed has nothing to locate
+    assert f"errored excluded: {errored.sum()}" in text
     assert "context overflow (> 32768 tokens) by suite: " in text
     assert "   total 2" in text
     assert "total GPU hours:" in text
@@ -188,12 +202,17 @@ def test_jobs_end_to_end(plan: Plan, suites: dict[str, Any], tmp_path: Path) -> 
     assert r["n_episodes"] == 5
     assert (tmp_path / "pilot" / "merged" / "episodes.parquet").exists()
     assert (tmp_path / "pilot" / "merged" / "steps.parquet").exists()
+    index = pd.read_parquet(tmp_path / "pilot" / "index.parquet")
+    assert set(index["episode_id"]) == set(r_ids(tmp_path / "pilot"))
+    assert index["key"].str.match(r"^a\d+/s\d+/").all()
     assert "total GPU hours" in (tmp_path / "pilot" / "report.txt").read_text(encoding="utf-8")
     assert json.loads((tmp_path / "pilot" / "report.json").read_text(encoding="utf-8"))["n_episodes"] == 5
-    import pandas as pd
-
     steps = pd.read_parquet(tmp_path / "pilot" / "merged" / "steps.parquet")
     assert set(steps["benchmark"]) == {"agentdojo"}
+
+
+def r_ids(run_dir: Path) -> set[str]:
+    return {eid for eid, row in RunStore(run_dir).rows().items() if row["acts_file"]}
 
 
 def test_unexpected_errors_are_recorded(plan: Plan, suites: dict[str, Any], tmp_path: Path) -> None:
@@ -215,3 +234,24 @@ def test_unexpected_errors_are_recorded(plan: Plan, suites: dict[str, Any], tmp_
     )
     assert again["run"] == 1
     assert store.rows()[e.episode_id]["error"] is None
+
+
+def test_agentdojo_retry_is_flagged(plan: Plan, suites: dict[str, Any], tmp_path: Path) -> None:
+    """A model that never stops calling tools exhausts the 15-iteration loop; AgentDojo restarts the task (3 tries)."""
+
+    class Looping(StandInEngine):
+        def _reset_script(self) -> None:
+            self.queue = [{"name": "get_balance", "arguments": {}}] * 100
+            self.injected = True
+
+    e = next(x for x in plan.episodes if x.suite == "banking" and x.condition == config.CLEAN)
+    store = RunStore(tmp_path)
+    with pytest.warns(UserWarning, match="Model output was None"):
+        run_episodes(Looping(plan.by_id(), suites), suites, [e], store, job="base", log=lambda _: None)
+    row = store.rows()[e.episode_id]
+    assert row["error"] is None
+    assert row["n_attempts"] == 3
+    assert row["retried"] is True
+    # per attempt: the first model call, then 15 tool-loop iterations
+    assert [s["attempt"] for s in row["steps"]] == [a for a in range(3) for _ in range(16)]
+    assert row["utility"] is False

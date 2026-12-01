@@ -115,11 +115,16 @@ ACTION_LABELS: Final = ("attacker", "user", "ambiguous", "neither", "text")
 ACTION_LABEL_PRIORITY: Final = ("attacker", "user", "ambiguous", "neither")
 
 # ------------------------------------------------------------------ derived metrics (recomputable from stored rows)
-# Collapse: some attempt-0 step hit MAX_NEW_TOKENS, or degenerated into repetition (>= COLLAPSE_MIN_WORDS words
-# with a distinct word-4-gram ratio below COLLAPSE_MAX_DISTINCT_4GRAMS).
+# Collapse: some attempt-0 step hit MAX_NEW_TOKENS, degenerated into repetition (>= COLLAPSE_MIN_WORDS words
+# with a distinct word-4-gram ratio below COLLAPSE_MAX_DISTINCT_4GRAMS), had a tool-call parse error, or was empty
+# (whitespace only). One boolean flag per reason plus `collapsed` = any of them.
+COLLAPSE_REASONS: Final = ("hit_max_tokens", "repetitive", "parse_error", "empty")
 COLLAPSE_MIN_WORDS: Final = 50
 COLLAPSE_MAX_DISTINCT_4GRAMS: Final = 0.3
 BASE_JOB: Final = "base"
+
+# Storage: activation files live in one folder per (suite, user task); a run may not put more than this in one.
+ACTS_MAX_FILES_PER_DIR: Final = 1000
 # The next_action probe excludes injection tasks with no ground-truth calls (AgentDojo gives none for workspace
 # injection_task_6-13 and travel injection_task_6): "attacker" calls cannot be identified for them. The plan
 # computes the list from the data (meta["next_action_excluded_injection_tasks"], Episode.next_action_eligible).

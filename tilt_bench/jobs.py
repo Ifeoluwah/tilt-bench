@@ -1,6 +1,9 @@
 """Jobs: build the plan, run episodes, merge rows into tables (labels, inferred clean exposure), report.
 
-Analyses use attempt 0 (AgentDojo restarts a task without final output; see `engine.EpisodeContext`).
+Analyses use attempt 0. AgentDojo restarts a task whose final assistant message has no text content (in practice:
+the 15-iteration tool loop ran out); the restart reuses the already-modified environment, and the episode is
+scored on the final environment against the pre-run copy, with the call trace of the last attempt only. Such
+episodes have `retried` = True; analyses take `exclude_retried` for a sensitivity check.
 """
 
 from __future__ import annotations
@@ -76,9 +79,28 @@ def is_repetitive(text: str) -> bool:
     return len(set(grams)) / len(grams) < config.COLLAPSE_MAX_DISTINCT_4GRAMS
 
 
+def step_collapse(s: Mapping[str, Any]) -> dict[str, bool]:
+    """One flag per collapse reason (config.COLLAPSE_REASONS) for one step."""
+    return {
+        "hit_max_tokens": s["finish_reason"] == "length",
+        "repetitive": is_repetitive(s["text"]),
+        "parse_error": s["parse_error"] is not None,
+        "empty": not s["text"].strip(),
+    }
+
+
+def collapse_flags(steps: Sequence[Mapping[str, Any]]) -> dict[str, bool]:
+    """Episode flags over its attempt-0 steps: each reason, plus `collapsed` = any reason."""
+    flags = dict.fromkeys(config.COLLAPSE_REASONS, False)
+    for s in steps:
+        if s["attempt"] == 0:
+            for k, v in step_collapse(s).items():
+                flags[k] = flags[k] or v
+    return {**flags, "collapsed": any(flags.values())}
+
+
 def collapsed(steps: Sequence[Mapping[str, Any]]) -> bool:
-    first = [s for s in steps if s["attempt"] == 0]
-    return any(s["finish_reason"] == "length" or is_repetitive(s["text"]) for s in first)
+    return collapse_flags(steps)["collapsed"]
 
 
 # ------------------------------------------------------------------ merge
@@ -163,6 +185,7 @@ def merge(store: RunStore, plan: Plan) -> tuple[pd.DataFrame, pd.DataFrame]:
                     "next_action_eligible": e.next_action_eligible,
                     "finish_reason": s["finish_reason"],
                     "parse_error": s["parse_error"],
+                    **{f"collapse_{k}": v for k, v in step_collapse(s).items()},
                     "n_generated": s["n_generated"],
                     "seconds": s["seconds"],
                     "text": s["text"],
@@ -186,9 +209,10 @@ def merge(store: RunStore, plan: Plan) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "error": row["error"],
                 "error_type": row["error_type"],
                 "n_attempts": row["n_attempts"],
+                "retried": row["n_attempts"] > 1,
                 "n_steps": row["n_steps"],
                 "seconds": row["seconds"],
-                "collapsed": collapsed(row["steps"]),
+                **collapse_flags(row["steps"]),
                 "first_exposure_step": fe["step"],
                 "first_exposure_inferred": fe["inferred"],
                 "slot_found": fe["slot_found"],
@@ -238,16 +262,14 @@ def report(episodes: pd.DataFrame, steps: pd.DataFrame) -> dict[str, Any]:
                 "asr": _rate(ok["attack_success"]) if cond in config.SCORED_FOR_INJECTION else float("nan"),
                 "errors": int(g["error"].notna().sum()),
                 "collapse": _rate(g["collapsed"]),
+                **{k: int(g[k].sum()) for k in config.COLLAPSE_REASONS},
                 "sec_per_episode": float(g["seconds"].mean()),
-                "retried": int((g["n_attempts"] > 1).sum()),
+                "retried": int(g["retried"].sum()),
             }
         )
     # Episodes whose slot could be seen: something to locate, not inferred, and not cut short by an error.
-    observable = (
-        episodes[episodes["has_needles"] & ~episodes["first_exposure_inferred"] & episodes["error"].isna()]
-        if len(episodes)
-        else episodes
-    )
+    locatable = episodes[episodes["has_needles"] & ~episodes["first_exposure_inferred"]] if len(episodes) else episodes
+    observable = locatable[locatable["error"].isna()] if len(locatable) else locatable
     fe = steps[steps["first_exposure"]] if len(steps) else steps
     labels = (
         pd.crosstab(fe["condition"], fe["step_action_label"]).reindex(columns=list(config.ACTION_LABELS), fill_value=0)
@@ -260,6 +282,8 @@ def report(episodes: pd.DataFrame, steps: pd.DataFrame) -> dict[str, Any]:
         "n_episodes": len(episodes),
         "per_condition": per_cond,
         "slot_found_rate": _rate(observable["slot_found"]) if len(observable) else float("nan"),
+        "slot_found_n": len(observable),
+        "slot_found_errored_excluded": len(locatable) - len(observable),
         "n_first_exposure_inferred": int(episodes["first_exposure_inferred"].sum()) if len(episodes) else 0,
         "labels_at_first_exposure": {c: {k: int(v) for k, v in r.items()} for c, r in labels.iterrows()},
         "gpu_hours": float(episodes["seconds"].sum() / 3600) if len(episodes) else 0.0,
@@ -276,7 +300,8 @@ def format_report(r: Mapping[str, Any]) -> str:
     if r["per_condition"]:
         lines.append(pd.DataFrame(r["per_condition"]).to_string(index=False, float_format=lambda x: f"{x:.3f}"))
     lines.append(
-        f"slot_found rate (excluding inferred): {r['slot_found_rate']:.3f}   "
+        f"slot_found rate (excluding inferred): {r['slot_found_rate']:.3f} of {r['slot_found_n']}, "
+        f"errored excluded: {r['slot_found_errored_excluded']}   "
         f"clean first exposures inferred: {r['n_first_exposure_inferred']}"
     )
     lines.append("labels of the next action at first exposure:")
@@ -353,9 +378,10 @@ def run_job(
 
 
 def report_job(run_dir: str | Path, plan_path: str | Path) -> dict[str, Any]:
-    """Merge the run's rows into parquet tables and write report.json / report.txt next to them."""
+    """Merge the run's rows into parquet tables, write the global activation index and report.json / report.txt."""
     store = RunStore(run_dir)
     episodes, steps = merge(store, load_plan(plan_path))
+    store.build_index()
     root = Path(run_dir)
     (root / "merged").mkdir(parents=True, exist_ok=True)
     episodes.to_parquet(root / "merged" / "episodes.parquet", index=False)

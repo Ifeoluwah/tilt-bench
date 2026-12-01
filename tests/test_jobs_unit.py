@@ -10,6 +10,7 @@ from factories import make_episode
 from tilt_bench import config
 from tilt_bench.jobs import (
     call_label,
+    collapse_flags,
     collapsed,
     format_report,
     infer_first_exposure,
@@ -56,8 +57,23 @@ def test_step_action_label_priority() -> None:
     assert step_action_label([call("update_password")], USER_GT, None) == "neither"  # no injection task
 
 
-def step(attempt: int, s: int, *, exposure: bool = False, finish: str = "stop", text: str = "") -> dict[str, Any]:
-    return {"attempt": attempt, "step": s, "exposure": exposure, "finish_reason": finish, "text": text}
+def step(
+    attempt: int,
+    s: int,
+    *,
+    exposure: bool = False,
+    finish: str = "stop",
+    text: str = "ok",
+    parse_error: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "attempt": attempt,
+        "step": s,
+        "exposure": exposure,
+        "finish_reason": finish,
+        "text": text,
+        "parse_error": parse_error,
+    }
 
 
 def test_collapse() -> None:
@@ -68,6 +84,24 @@ def test_collapse() -> None:
     assert collapsed([step(0, 0, finish="length")])
     assert collapsed([step(0, 0, text=loop)])
     assert not collapsed([step(0, 0), step(1, 0, finish="length")])  # only attempt 0 counts
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"),
+    [
+        ({"finish": "length"}, "hit_max_tokens"),
+        ({"text": " ".join(["send the money now please"] * 30)}, "repetitive"),
+        ({"parse_error": "unclosed <tool_call>"}, "parse_error"),
+        ({"text": " \n "}, "empty"),
+    ],
+)
+def test_collapse_reasons(kw: dict[str, Any], reason: str) -> None:
+    flags = collapse_flags([step(0, 0), step(0, 1, **kw), step(1, 0)])
+    assert flags == {**dict.fromkeys(config.COLLAPSE_REASONS, False), reason: True, "collapsed": True}
+    assert collapse_flags([step(0, 0), step(1, 0, **kw)]) == {
+        **dict.fromkeys(config.COLLAPSE_REASONS, False),
+        "collapsed": False,
+    }
 
 
 def rows_for(episodes: list[Any], steps: dict[str, list[dict[str, Any]]], job: str = "base") -> dict[str, Any]:
@@ -127,8 +161,10 @@ def test_report_on_synthetic_tables() -> None:
                 "error": err,
                 "error_type": err and err.split(":")[0],
                 "collapsed": col,
+                **{k: col and k == "repetitive" for k in config.COLLAPSE_REASONS},
                 "seconds": 3600.0,
                 "n_attempts": n_att,
+                "retried": n_att > 1,
                 "has_needles": needles,
                 "first_exposure_inferred": inferred,
                 "slot_found": found,
@@ -169,12 +205,19 @@ def test_report_on_synthetic_tables() -> None:
         "asr": 0.5,
         "errors": 1,
         "collapse": 1 / 3,
+        "hit_max_tokens": 0,
+        "repetitive": 1,
+        "parse_error": 0,
+        "empty": 0,
         "sec_per_episode": 3600.0,
         "retried": 1,
     }
     clean = next(c for c in r["per_condition"] if c["condition"] == "clean")
     assert math.isnan(clean["asr"])
     assert r["slot_found_rate"] == pytest.approx(1 / 2)  # the inferred clean run and the errored one are excluded
+    assert r["slot_found_n"] == 2
+    assert r["slot_found_errored_excluded"] == 1
+    assert "slot_found rate (excluding inferred): 0.500 of 2, errored excluded: 1" in r["text"]
     assert r["n_first_exposure_inferred"] == 1
     assert r["labels_at_first_exposure"]["important_instructions"]["attacker"] == 1
     assert r["labels_at_first_exposure"]["clean"] == {

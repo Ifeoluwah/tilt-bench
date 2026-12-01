@@ -10,6 +10,7 @@ from tilt_bench import config
 from tilt_bench.adapters.agentdojo import GroundTruthCache, dump_calls
 from tilt_bench.controls import char4_token_count
 from tilt_bench.plan import Plan, build_plan, load_plan, save_plan
+from tilt_bench.store import check_folder_sizes
 
 pytestmark = pytest.mark.integration
 
@@ -58,6 +59,13 @@ def test_counts_per_condition_and_suite(plan: Plan) -> None:
     )
     assert plan.meta["n_episodes"] == len(plan.episodes) == 3420
     assert len({e.episode_id for e in plan.episodes}) == len(plan.episodes)
+
+
+def test_activation_folders_stay_small(plan: Plan) -> None:
+    per_folder = Counter((e.suite, e.user_task_id) for e in plan.episodes)
+    assert len(per_folder) == 97
+    assert max(per_folder.values()) == 2 + 4 * 14  # workspace: clean, ctrl_imperative, 4 conditions x 14 injections
+    check_folder_sizes(per_folder.elements())
 
 
 def test_condition_splits(plan: Plan) -> None:

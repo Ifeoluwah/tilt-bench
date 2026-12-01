@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from tilt_bench.adapters import agentdojo as benchmark
 from tilt_bench.engine import EngineError, StepRecord
-from tilt_bench.store import RunStore, activation_key
+from tilt_bench.store import RunStore, activation_key, check_folder_sizes
 
 if TYPE_CHECKING:
     import torch
@@ -99,6 +99,7 @@ def run_episode(
         error = "".join(traceback.format_exception_only(exc)).strip()
     finally:
         steps = engine.end_episode()
+    n_attempts = 1 + max((s.attempt for s in steps), default=0)
     row = {
         **ids_row(e, model_id),
         "suite": e.suite,
@@ -115,7 +116,8 @@ def run_episode(
         "attack_success": attack_success,
         "error": error,
         "error_type": error_type,
-        "n_attempts": 1 + max((s.attempt for s in steps), default=0),
+        "n_attempts": n_attempts,
+        "retried": n_attempts > 1,
         "n_steps": len(steps),
         "seconds": time.perf_counter() - t0,
         "steps": [step_row(e, s, model_id) for s in steps],
@@ -146,6 +148,7 @@ def run_episodes(
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
     """Run this shard's episodes that have no row yet (resumable). Returns counts."""
+    check_folder_sizes((e.suite, e.user_task_id) for e in episodes)
     todo = shard_of(episodes, shard, n_shards)
     done = store.done_ids(include_errors=not retry_errors)
     counts = {"assigned": len(todo), "skipped": 0, "run": 0, "errors": 0}
