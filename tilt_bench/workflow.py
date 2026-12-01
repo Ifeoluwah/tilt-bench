@@ -66,20 +66,30 @@ class Paths:
 # ------------------------------------------------------------------ setup
 
 
-def download_model(paths: Paths, *, revision: str | None = config.MODEL_REVISION) -> dict[str, Any]:
-    """Weights + tokenizer into the volume (skipped if already there); records the downloaded commit."""
-    from huggingface_hub import HfApi, snapshot_download
+def download_model(paths: Paths, *, revision: str = config.MODEL_REVISION) -> dict[str, Any]:
+    """Weights + tokenizer at exactly `revision` into the volume (skipped if that commit is already there)."""
+    from huggingface_hub import snapshot_download
 
-    sha = HfApi().model_info(config.MODEL_ID, revision=revision).sha
-    if paths.model_revision() != sha:
+    if paths.model_revision() != revision:
         snapshot_download(
             config.MODEL_ID,
-            revision=sha,
+            revision=revision,
             local_dir=paths.model_dir,
             allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "tokenizer*", "merges*", "vocab*"],
         )
-        (paths.model_dir / "REVISION").write_text(f"{sha}\n", encoding="utf-8")
-    return {"model": config.MODEL_ID, "revision": sha, "pinned": revision is not None, "dir": str(paths.model_dir)}
+        (paths.model_dir / "REVISION").write_text(f"{revision}\n", encoding="utf-8")
+    return {"model": config.MODEL_ID, "revision": revision, "dir": str(paths.model_dir)}
+
+
+def download_tokenizer(dest: str | Path, *, revision: str = config.MODEL_REVISION) -> Path:
+    """Only the tokenizer files (config.TOKENIZER_FILES, no weights) at exactly `revision`: CI's real-tokenizer tests.
+
+    Writes no REVISION file, so a tokenizer-only directory is never mistaken for a full model download.
+    """
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(config.MODEL_ID, revision=revision, local_dir=dest, allow_patterns=list(config.TOKENIZER_FILES))
+    return Path(dest)
 
 
 def check_environment(lock_path: str | Path) -> dict[str, Any]:

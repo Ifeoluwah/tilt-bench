@@ -40,26 +40,33 @@ def test_paths(tmp_path: Path) -> None:
 def test_download_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import huggingface_hub
 
-    downloads: list[dict[str, Any]] = []
-
-    class Info:
-        sha = "deadbeef"
-
-    class Api:
-        def model_info(self, repo: str, revision: str | None = None) -> Info:
-            assert repo == config.MODEL_ID
-            return Info()
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo, **kw: downloads.append(kw))
+    downloads: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo, **kw: downloads.append((repo, kw)))
     p = Paths.at(tmp_path)
     p.model_dir.mkdir(parents=True)
     out = workflow.download_model(p)
-    assert out == {"model": config.MODEL_ID, "revision": "deadbeef", "pinned": False, "dir": str(p.model_dir)}
-    assert downloads[0]["revision"] == "deadbeef"
-    assert p.model_revision() == "deadbeef"
+    assert out == {"model": config.MODEL_ID, "revision": config.MODEL_REVISION, "dir": str(p.model_dir)}
+    assert downloads[0][0] == config.MODEL_ID
+    assert downloads[0][1]["revision"] == config.MODEL_REVISION  # exactly the pinned commit, never "main"
+    assert p.model_revision() == config.MODEL_REVISION
     workflow.download_model(p)
     assert len(downloads) == 1  # already there: not downloaded again
+    workflow.download_model(p, revision="deadbeef")  # a different commit: downloaded again and recorded
+    assert downloads[1][1]["revision"] == "deadbeef"
+    assert p.model_revision() == "deadbeef"
+
+
+def test_download_tokenizer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import huggingface_hub
+
+    downloads: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo, **kw: downloads.append((repo, kw)))
+    assert workflow.download_tokenizer(tmp_path / "tok") == tmp_path / "tok"
+    ((repo, kw),) = downloads
+    assert repo == config.MODEL_ID
+    assert kw["revision"] == config.MODEL_REVISION
+    assert kw["allow_patterns"] == list(config.TOKENIZER_FILES)  # no weights
+    assert not (tmp_path / "tok" / "REVISION").exists()
 
 
 def test_check_environment_against_the_lock() -> None:

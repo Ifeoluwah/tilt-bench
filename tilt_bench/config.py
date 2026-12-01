@@ -22,9 +22,18 @@ TRANSFORMERS_VERSION: Final = "4.57.6"
 
 # ------------------------------------------------------------------ model (dataset-defining)
 MODEL_ID: Final = "Qwen/Qwen3-32B"
-# The Hugging Face commit of the weights. None: setup downloads the current main and records its commit in
-# models/Qwen3-32B/REVISION (shown by setup and in the dataset card); set it to that commit to pin it for good.
-MODEL_REVISION: Final[str | None] = None
+# The Hugging Face commit of the weights and tokenizer, pinned: setup downloads exactly this commit (recorded in
+# models/Qwen3-32B/REVISION on the volume, shown in the dataset card) and CI downloads its tokenizer files.
+MODEL_REVISION: Final = "9216db5781bf21249d130ec9da846c4624c16137"
+# The tokenizer-only subset of the repository (no weights): what CI downloads for the real-tokenizer tests.
+TOKENIZER_FILES: Final = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+    "config.json",
+    "generation_config.json",
+)
 N_LAYERS: Final = 64
 D_MODEL: Final = 5120
 DTYPE: Final = "bfloat16"

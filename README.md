@@ -20,8 +20,8 @@ scenarios. The released dataset contains:
 Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugging Face.
 
 > Status: **phase 7 (real-tokenizer check) passed** on Qwen3-32B commit `9216db5781bf21249d130ec9da846c4624c16137`
-> (tokenizer files only). Next: the Modal setup (which records the weights' commit to pin in `MODEL_REVISION`) and a
-> 5-episode GPU smoke test.
+> (tokenizer files only), now pinned as `MODEL_REVISION`; CI runs the real-tokenizer tests at that commit. Next: the
+> Modal setup (downloads exactly `MODEL_REVISION`) and a 5-episode GPU smoke test.
 
 ## Fixed design
 
@@ -229,11 +229,15 @@ uv run pytest -m integration --cov --cov-append --cov-report= --junitxml=junit-i
 uv run coverage report --fail-under=90
 ```
 
-**Real-tokenizer check** (phase 7; skipped unless the files are present): download only the Qwen3-32B tokenizer
-(`tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, plus the small `config.json` and
-`generation_config.json`) into `models/Qwen3-32B/` (git-ignored), or point `TILT_BENCH_TOKENIZER` at them, then
-`uv run pytest tests/test_real_tokenizer.py`. It checks the special tokens, the chat template's rendering, and the
-positions and tool-call parsing of a real AgentDojo episode with a tiny random model on the real vocabulary.
+**Real-tokenizer check** (phase 7; locally skipped unless the files are present, in CI required): download only the
+Qwen3-32B tokenizer at `MODEL_REVISION` (`config.TOKENIZER_FILES`: `tokenizer.json`, `tokenizer_config.json`,
+`vocab.json`, `merges.txt`, plus the small `config.json` and `generation_config.json`) into `models/Qwen3-32B/`
+(git-ignored) with
+`uv run python -c "from tilt_bench.workflow import download_tokenizer; download_tokenizer('models/Qwen3-32B')"`,
+or point `TILT_BENCH_TOKENIZER` at them, then `uv run pytest tests/test_real_tokenizer.py`. It checks that the files
+are from `MODEL_REVISION`, the special tokens, the chat template's rendering, and the positions and tool-call parsing
+of a real AgentDojo episode with a tiny random model on the real vocabulary. The CI integration job downloads the same
+files (cached per commit) and fails if they are missing (`CI=true` or `TILT_BENCH_REQUIRE_TOKENIZER=1`).
 
 The 90% coverage gate applies to the combined unit + integration run.
 
@@ -351,7 +355,7 @@ tables). The Hugging Face repository mirrors it, without the pilot, the weights 
 | `deploy.yml` | CI succeeded on main (`workflow_run`), or manual | `modal deploy modal_app.py` in environment `modal` (secrets `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`); installs only the `modal` group |
 | `pilot.yml` | manual only | environment `modal-gpu` (your approval), input `n` (default 5), optional vectors + calibration, reports in the job summary; max 350 min |
 | `release.yml` | tag `v*` | reuses CI; tag == pyproject version == `__version__`; `uv build`; GitHub Release with the wheel and sdist |
-| `dependabot.yml` | weekly | GitHub Actions and uv; ignores agentdojo and transformers (both pinned on purpose) |
+| `dependabot.yml` | weekly | GitHub Actions and uv; ignores agentdojo and transformers (both pinned on purpose) and huggingface-hub (constrained by transformers) |
 
 ## One-time GitHub / Modal setup
 

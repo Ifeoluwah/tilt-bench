@@ -78,6 +78,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.11"
+      # The real-tokenizer tests fail (not skip) if the tokenizer is missing (CI=true is also set by GitHub).
+      TILT_BENCH_REQUIRE_TOKENIZER: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
@@ -85,6 +87,18 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --locked
+      - name: Model revision
+        id: model
+        run: echo "revision=$(uv run python -c 'from tilt_bench import config; print(config.MODEL_REVISION)')" >> "$GITHUB_OUTPUT"
+      # Tokenizer files only (about 16 MB, no weights), keyed on the pinned commit.
+      - name: Cache the Qwen3-32B tokenizer
+        uses: actions/cache@v6
+        with:
+          path: models/Qwen3-32B
+          key: qwen3-32b-tokenizer-${{ steps.model.outputs.revision }}
+      # Runs on a cache hit too: files already at MODEL_REVISION are not downloaded again.
+      - name: Download the Qwen3-32B tokenizer
+        run: uv run python -c "from tilt_bench.workflow import download_tokenizer; download_tokenizer('models/Qwen3-32B')"
       - name: Unit tests (for coverage)
         run: uv run pytest -m "not integration" --cov --cov-report= --junitxml=junit-unit.xml
       - name: Integration tests

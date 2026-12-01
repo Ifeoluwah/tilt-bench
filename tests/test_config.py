@@ -1,5 +1,6 @@
 """config.py: internal consistency, and the pinned versions match what is installed and locked."""
 
+import re
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -21,6 +22,14 @@ def test_transformers_pinned_consistently() -> None:
     assert _locked_version("transformers") == config.TRANSFORMERS_VERSION
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert f"transformers=={config.TRANSFORMERS_VERSION}" in pyproject["project"]["dependencies"]
+
+
+def test_model_revision_is_pinned() -> None:
+    # Setup and CI download exactly this commit; None would mean "whatever main is on the day of download".
+    revision: object = config.MODEL_REVISION
+    assert revision is not None, "MODEL_REVISION must be pinned to a Hugging Face commit"
+    assert isinstance(revision, str)
+    assert re.fullmatch(r"[0-9a-f]{40}", revision), f"not a full commit hash: {revision}"
 
 
 def test_agentdojo_pinned_consistently() -> None:

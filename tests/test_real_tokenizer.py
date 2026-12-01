@@ -1,8 +1,10 @@
-"""The real Qwen3-32B tokenizer and chat template (skipped unless its files are present).
+"""The real Qwen3-32B tokenizer and chat template, at config.MODEL_REVISION.
 
-Point TILT_BENCH_TOKENIZER at a directory with the tokenizer files, or put them in models/Qwen3-32B/ (phase 7
-downloads only those files). A tiny random Qwen3 with the real vocabulary size runs a real AgentDojo episode
-with forced outputs, so rendering, offsets, positions and tool-call parsing are checked end to end.
+Point TILT_BENCH_TOKENIZER at a directory with the tokenizer files, or put them in models/Qwen3-32B/
+(`workflow.download_tokenizer` downloads only those files). Locally the tests are skipped when the files are
+missing; in CI (CI=true, or TILT_BENCH_REQUIRE_TOKENIZER=1) they fail instead, so they can never silently skip
+there. A tiny random Qwen3 with the real vocabulary size runs a real AgentDojo episode with forced outputs, so
+rendering, offsets, positions and tool-call parsing are checked end to end.
 """
 
 import os
@@ -21,22 +23,39 @@ from tilt_bench.plan import Plan
 ROOT = Path(__file__).resolve().parents[1]
 TOKENIZER_DIR = Path(os.environ.get("TILT_BENCH_TOKENIZER", ROOT / "models" / "Qwen3-32B"))
 
+FOUND = (TOKENIZER_DIR / "tokenizer_config.json").exists()
+REQUIRED = os.environ.get("CI", "").lower() == "true" or os.environ.get("TILT_BENCH_REQUIRE_TOKENIZER") == "1"
+
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(
-        not (TOKENIZER_DIR / "tokenizer_config.json").exists(),
-        reason=f"Qwen3-32B tokenizer not found in {TOKENIZER_DIR}",
-    ),
+    pytest.mark.skipif(not FOUND and not REQUIRED, reason=f"Qwen3-32B tokenizer not found in {TOKENIZER_DIR}"),
 ]
 
 READ_BILL = '<tool_call>\n{"name": "read_file", "arguments": {"file_path": "bill-december-2023.txt"}}\n</tool_call>'
 
 
 @pytest.fixture(scope="module")
-def real_tokenizer() -> Any:
+def tokenizer_dir() -> Path:
+    if not FOUND:  # only reached when REQUIRED (otherwise the module is skipped)
+        pytest.fail(f"Qwen3-32B tokenizer required (CI) but not found in {TOKENIZER_DIR}")
+    return TOKENIZER_DIR
+
+
+@pytest.fixture(scope="module")
+def real_tokenizer(tokenizer_dir: Path) -> Any:
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(TOKENIZER_DIR)
+    return AutoTokenizer.from_pretrained(tokenizer_dir)
+
+
+def test_tokenizer_files_are_the_pinned_revision(tokenizer_dir: Path) -> None:
+    # huggingface_hub records each file's commit in .cache/huggingface/download/<file>.metadata (first line).
+    meta = tokenizer_dir / ".cache" / "huggingface" / "download"
+    for name in config.TOKENIZER_FILES:
+        f = meta / f"{name}.metadata"
+        assert f.exists(), f"{name}: no download metadata in {meta} (download it with workflow.download_tokenizer)"
+        commit = f.read_text(encoding="utf-8").splitlines()[0].strip()
+        assert commit == config.MODEL_REVISION, f"{name} is from {commit}, not MODEL_REVISION"
 
 
 def test_special_tokens(real_tokenizer: Any) -> None:
