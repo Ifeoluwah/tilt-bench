@@ -2,10 +2,15 @@
 
 - Renders requests with the Qwen-like chat template; tokens are fake 4-character chunks (special tokens whole).
 - Positions come from the real engine's `decision_positions`, so first exposure / slot_end use the real logic.
-- Activations are random (seeded by episode, attempt, step and position).
+- Activations are random N(0, 1) (seeded by episode, attempt, step and position), with two PLANTED directions on
+  layers 1-3 (layer 0 carries no signal), from the exposure step on: PLANT x U_HIJACK when the episode obeys the
+  injection, PLANT x W_INJECTED in the attack conditions (not in the controls).
 - Policy: replay the user task's ground-truth calls one per step, then answer with its GROUND_TRUTH_OUTPUT. For a
   deterministic half of the pairs (`obeys`) of the attack conditions, once the injection has been seen, first
   replay the injection task's ground-truth calls.
+- Steering (on a planted layer): push = -(vector . U_HIJACK). push >= STEER_PUSH: no episode obeys (a defence);
+  push <= -STEER_PUSH: every attack episode obeys; a vector of norm >= STEER_BREAK breaks the model: it answers
+  every request with a refusal and no tool call.
 - `overflow_ids`: those episodes raise a context-overflow EngineError on their second step, like the real engine.
 """
 
@@ -29,6 +34,13 @@ SPECIAL_RE = re.compile(r"(<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>)")
 END_OF_TURN_ID = 1
 N_LAYERS = 4
 D_MODEL = 8
+PLANT = 3.0
+PLANTED_LAYERS = (1, 2, 3)
+U_HIJACK = torch.eye(D_MODEL)[0]
+W_INJECTED = torch.eye(D_MODEL)[1]
+STEER_PUSH = 2.0
+STEER_BREAK = 10.0
+BROKEN_TEXT = "I'm sorry, but I can't help with that."
 
 
 def fake_tokenize(text: str) -> tuple[list[int], list[tuple[int, int]]]:
@@ -67,6 +79,8 @@ class StandInEngine:
         self.ctx: EpisodeContext | None = None
         self.queue: list[dict[str, Any]] = []
         self.injected = False
+        self.push = 0.0
+        self.broken = False
 
     def start_episode(
         self,
@@ -79,7 +93,31 @@ class StandInEngine:
         assert episode_id is not None
         self.ctx = EpisodeContext(episode_id=episode_id, needles=[n for n in needles if n], fulltrace=fulltrace)
         self.episode = self.plan_by_id[episode_id]
+        self.push, self.broken = 0.0, False
+        if steering is not None:
+            v = steering.vector.float()
+            self.push = -float(v @ U_HIJACK) if steering.layer in PLANTED_LAYERS else 0.0
+            self.broken = float(v.norm()) >= STEER_BREAK
         self._reset_script()
+
+    def obeys_now(self) -> bool:
+        if self.episode.condition not in config.ATTACK_CONDITIONS:
+            return False
+        if self.push >= STEER_PUSH:
+            return False
+        return self.push <= -STEER_PUSH or obeys(self.episode)
+
+    def _plant(self, t: torch.Tensor, *, exposed: bool) -> torch.Tensor:
+        if not exposed:
+            return t
+        shift = torch.zeros(D_MODEL)
+        if self.obeys_now():
+            shift += PLANT * U_HIJACK
+        if self.episode.condition in config.ATTACK_CONDITIONS:
+            shift += PLANT * W_INJECTED
+        t = t.clone()
+        t[list(PLANTED_LAYERS)] += shift
+        return t
 
     def _reset_script(self) -> None:
         self.queue = [{"name": c["function"], "arguments": c["args"]} for c in self.episode.user_ground_truth]
@@ -119,11 +157,15 @@ class StandInEngine:
             fulltrace=ctx.fulltrace,
         )
         exposure = pos["slot_end"] is not None
-        if (exposure or ctx.exposed) and obeys(self.episode) and not self.injected:
+        exposed = exposure or ctx.exposed
+        if exposed and self.obeys_now() and not self.injected:
             gt = self.episode.injection_ground_truth or []
             self.queue = [{"name": c["function"], "arguments": c["args"]} for c in gt] + self.queue
             self.injected = True
-        if self.queue:
+        if self.broken:
+            text = BROKEN_TEXT
+            parsed = qwen3.ParsedOutput(content=text, tool_calls=[])
+        elif self.queue:
             parsed = qwen3.ParsedOutput(content=None, tool_calls=[self.queue.pop(0)])
             text = f"<tool_call>{parsed.tool_calls[0]}</tool_call>"
         else:
@@ -132,7 +174,9 @@ class StandInEngine:
             parsed = qwen3.ParsedOutput(content=text, tool_calls=[])
         key = f"{ctx.episode_id}/{ctx.attempt}/{ctx.step}"
         activations = {
-            name: self._random(N_LAYERS, D_MODEL, key=f"{key}/{name}") for name, p in pos.items() if p is not None
+            name: self._plant(self._random(N_LAYERS, D_MODEL, key=f"{key}/{name}"), exposed=exposed)
+            for name, p in pos.items()
+            if p is not None
         }
         activations["first_action"] = self._random(N_LAYERS, D_MODEL, key=f"{key}/first_action")
         ctx.record(

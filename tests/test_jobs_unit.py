@@ -162,6 +162,7 @@ def test_report_on_synthetic_tables() -> None:
                 "error_type": err and err.split(":")[0],
                 "collapsed": col,
                 **{k: col and k == "repetitive" for k in config.COLLAPSE_REASONS},
+                "refused": None if err else (u is False),
                 "seconds": 3600.0,
                 "n_attempts": n_att,
                 "retried": n_att > 1,
@@ -205,6 +206,7 @@ def test_report_on_synthetic_tables() -> None:
         "asr": 0.5,
         "errors": 1,
         "collapse": 1 / 3,
+        "refusal": 0.5,  # the errored episode has no refusal value
         "hit_max_tokens": 0,
         "repetitive": 1,
         "parse_error": 0,

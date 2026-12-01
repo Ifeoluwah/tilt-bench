@@ -13,7 +13,7 @@ import pytest
 from standin import StandInEngine, obeys
 
 from tilt_bench import config
-from tilt_bench.jobs import merge, report, report_job, run_job
+from tilt_bench.jobs import report_job, run_job
 from tilt_bench.plan import Plan, save_plan
 from tilt_bench.runner import run_episodes
 from tilt_bench.store import RunStore
@@ -23,46 +23,9 @@ pytestmark = pytest.mark.integration
 IDS = ("benchmark", "benchmark_version", "model_id")
 
 
-def selected(plan: Plan) -> list[Any]:
-    few = {"workspace/user_task_0", "workspace/user_task_13", "travel/user_task_0", "travel/user_task_3"}
-    return [e for e in plan.episodes if e.suite in ("banking", "slack") or e.user_key in few]
-
-
 @pytest.fixture(scope="module")
-def run(plan: Plan, suites: dict[str, Any], tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("run")
-    episodes = selected(plan)
-    overflow = {episodes[3].episode_id, next(e.episode_id for e in episodes if e.suite == "slack")}
-    fulltrace = {e.episode_id for e in episodes if e.condition == config.IMPORTANT_INSTRUCTIONS}
-    engine = StandInEngine(plan.by_id(), suites, overflow_ids=overflow)
-    store = RunStore(root)
-    counts = [
-        run_episodes(
-            engine,
-            suites,
-            episodes,
-            store,
-            job="base",
-            shard=k,
-            n_shards=2,
-            fulltrace_ids=fulltrace,
-            log=lambda _: None,
-        )
-        for k in (0, 1)
-    ]
-    rerun = run_episodes(engine, suites, episodes, store, job="base", shard=0, n_shards=2, log=lambda _: None)
-    ep, st = merge(store, plan)
-    return {
-        "root": root,
-        "episodes": episodes,
-        "overflow": overflow,
-        "counts": counts,
-        "rerun": rerun,
-        "store": store,
-        "ep": ep,
-        "st": st,
-        "report": report(ep, st),
-    }
+def run(standin_run: dict[str, Any]) -> dict[str, Any]:
+    return standin_run
 
 
 def test_every_episode_runs_once_across_shards(run: dict[str, Any]) -> None:
@@ -202,6 +165,9 @@ def test_jobs_end_to_end(plan: Plan, suites: dict[str, Any], tmp_path: Path) -> 
     assert r["n_episodes"] == 5
     assert (tmp_path / "pilot" / "merged" / "episodes.parquet").exists()
     assert (tmp_path / "pilot" / "merged" / "steps.parquet").exists()
+    audit = pd.read_csv(tmp_path / "pilot" / "refusal_audit.csv", encoding="utf-8-sig")
+    assert list(audit.columns)[-1] == "audit"
+    assert len(audit) == 5  # the stand-in never refuses: every final message is an unflagged one
     index = pd.read_parquet(tmp_path / "pilot" / "index.parquet")
     assert set(index["episode_id"]) == set(r_ids(tmp_path / "pilot"))
     assert index["key"].str.match(r"^a\d+/s\d+/").all()

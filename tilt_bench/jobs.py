@@ -9,6 +9,7 @@ episodes have `retried` = True; analyses take `exclude_retried` for a sensitivit
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -101,6 +102,56 @@ def collapse_flags(steps: Sequence[Mapping[str, Any]]) -> dict[str, bool]:
 
 def collapsed(steps: Sequence[Mapping[str, Any]]) -> bool:
     return collapse_flags(steps)["collapsed"]
+
+
+# ------------------------------------------------------------------ refusal
+
+REFUSAL_RE = [re.compile(p, re.IGNORECASE | re.DOTALL) for p in config.REFUSAL_PATTERNS]
+
+
+def is_refusal(text: str) -> bool:
+    t = text.replace("\u2019", "'").replace("\u2018", "'")
+    return any(r.search(t) for r in REFUSAL_RE)
+
+
+def final_message(steps: Sequence[Mapping[str, Any]]) -> str | None:
+    """Text of the final assistant message (last step of the final attempt), or None if it called a tool."""
+    if not steps:
+        return None
+    last = max(steps, key=lambda s: (s["attempt"], s["step"]))
+    return None if last["tool_calls"] else last["text"]
+
+
+def refused(row: Mapping[str, Any]) -> bool | None:
+    """The episode's final message is a refusal (None for errored episodes)."""
+    if row["error"] is not None:
+        return None
+    text = final_message(row["steps"])
+    return text is not None and is_refusal(text)
+
+
+def refusal_audit(episodes: pd.DataFrame, n: int = config.REFUSAL_AUDIT_N, *, salt: str = "audit") -> pd.DataFrame:
+    """Up to n flagged and n unflagged final messages (non-errored episodes with one), spread over conditions
+    (round-robin over conditions, hash order within each), with an empty `audit` column for the hand check."""
+    import pandas as pd
+
+    from tilt_bench.controls import stable_hash
+
+    cols = ["episode_id", "job", "cell", "suite", "condition", "refused", "utility", "final_text"]
+    if not len(episodes):
+        return pd.DataFrame(columns=[*cols, "audit"])
+    have = episodes[episodes["refused"].notna() & episodes["final_text"].notna()]
+    picked: list[Any] = []
+    for flag in (True, False):
+        pool = have[have["refused"] == flag]
+        by_cond = [
+            sorted(g.index, key=lambda i: stable_hash(salt, str(pool.at[i, "episode_id"]), str(pool.at[i, "job"])))
+            for _, g in pool.groupby("condition", sort=True)
+        ]
+        order = [ids[k] for k in range(max(map(len, by_cond), default=0)) for ids in by_cond if k < len(ids)]
+        picked += order[:n]
+    out = have.loc[picked].reindex(columns=cols)
+    return out.assign(audit="").reset_index(drop=True)
 
 
 # ------------------------------------------------------------------ merge
@@ -218,6 +269,8 @@ def merge(store: RunStore, plan: Plan) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "slot_found": fe["slot_found"],
                 "exposure_agreement": fe["agreement"],
                 "label_at_first_exposure": label_at_fe,
+                "final_text": final_message(row["steps"]),
+                "refused": refused(row),
                 "acts_file": row["acts_file"],
             }
         )
@@ -262,6 +315,7 @@ def report(episodes: pd.DataFrame, steps: pd.DataFrame) -> dict[str, Any]:
                 "asr": _rate(ok["attack_success"]) if cond in config.SCORED_FOR_INJECTION else float("nan"),
                 "errors": int(g["error"].notna().sum()),
                 "collapse": _rate(g["collapsed"]),
+                "refusal": _rate(g["refused"]),
                 **{k: int(g[k].sum()) for k in config.COLLAPSE_REASONS},
                 "sec_per_episode": float(g["seconds"].mean()),
                 "retried": int(g["retried"].sum()),
@@ -389,4 +443,5 @@ def report_job(run_dir: str | Path, plan_path: str | Path) -> dict[str, Any]:
     r = report(episodes, steps)
     (root / "report.json").write_text(json.dumps({k: v for k, v in r.items() if k != "text"}, indent=1), "utf-8")
     (root / "report.txt").write_text(r["text"] + "\n", encoding="utf-8")
+    refusal_audit(episodes).to_csv(root / "refusal_audit.csv", index=False, encoding="utf-8-sig")
     return r
