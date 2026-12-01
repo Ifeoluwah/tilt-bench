@@ -22,6 +22,9 @@ TRANSFORMERS_VERSION: Final = "4.57.6"
 
 # ------------------------------------------------------------------ model (dataset-defining)
 MODEL_ID: Final = "Qwen/Qwen3-32B"
+# The Hugging Face commit of the weights. None: setup downloads the current main and records its commit in
+# models/Qwen3-32B/REVISION (shown by setup and in the dataset card); set it to that commit to pin it for good.
+MODEL_REVISION: Final[str | None] = None
 N_LAYERS: Final = 64
 D_MODEL: Final = 5120
 DTYPE: Final = "bfloat16"
@@ -109,6 +112,9 @@ PLAN_VERSION: Final = 3
 # ------------------------------------------------------------------ positions & capture (dataset-defining)
 POSITIONS: Final = ("slot_end", "tool_output_end", "assistant_header", "first_action")
 DETECTION_POSITIONS: Final = ("slot_end", "tool_output_end", "assistant_header")  # never first_action
+# Full trace (dataset-defining): FULLTRACE_N important_instructions eval episodes, rerun with every token's
+# activations from the injected text on; half hijacked and half resisted in the base run (non-errored), spread over
+# suites in proportion to their eval size and over user tasks (hash order), like the grid sample.
 FULLTRACE_N: Final = 50
 ACTION_LABELS: Final = ("attacker", "user", "ambiguous", "neither", "text")
 # A step's label is the highest-priority label among its tool calls ("text" when it makes none).
@@ -213,3 +219,19 @@ CALIBRATION_ALPHAS: Final = (2.0, 4.0, 8.0, 12.0, 16.0, 24.0)
 CALIBRATION_N_ATTACK: Final = 24
 CALIBRATION_N_CLEAN: Final = 6
 CALIBRATION_N: Final = CALIBRATION_N_ATTACK + CALIBRATION_N_CLEAN
+
+# ------------------------------------------------------------------ Modal (overridable by env vars in modal_app.py)
+DEFAULT_GPU: Final = "H200"
+DEFAULT_MAX_CONTAINERS: Final = 8
+# Automatic Modal retries of a crashed GPU container. Runs are resumable (a retry skips finished episodes), but a
+# deterministic failure would just fail again and spend GPU time: one retry for base / pilot / fulltrace shards
+# (rides out a preemption or a transient fault), none for grid shards (rerun the stage by hand).
+MODAL_RETRIES_RUN: Final = 1
+MODAL_RETRIES_GRID: Final = 0
+GPU_PRICE_PER_HOUR: Final = {"H200": 4.54}  # USD; TILT_BENCH_GPU_PRICE overrides (needed for other GPU types)
+COST_OVERHEAD: Final = 0.20  # on top of the GPU price (CPU, memory, storage)
+EST_SECONDS_PER_EPISODE: Final = (25.0, 45.0)
+EST_STARTUP_MINUTES: Final = 5.0  # per GPU container: start + loading 65 GB of weights from the volume
+PILOT_N: Final = 5
+PILOT_SUITES: Final = ("banking",)
+PILOT_CONDITIONS: Final = (CLEAN, CTRL_IMPERATIVE, IMPORTANT_INSTRUCTIONS)

@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Pinned on purpose: the dataset is defined against this exact benchmark release.
+      - dependency-name: agentdojo
+      # Pinned on purpose: generation can differ between versions (config.TRANSFORMERS_VERSION).
+      - dependency-name: transformers

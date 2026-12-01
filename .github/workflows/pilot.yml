@@ -1,0 +1,72 @@
+name: Pilot
+
+# Manual only. The `modal-gpu` environment should require your approval: this spends GPU money.
+# Runs the pilot (banking; clean, ctrl_imperative, important_instructions; n episodes), optionally the vectors and
+# the calibration stage, and puts the reports in the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      n:
+        description: Number of pilot episodes
+        type: number
+        default: 5
+      vectors:
+        description: Also compute the steering vectors (needs a merged base run)
+        type: boolean
+        default: false
+      calibrate:
+        description: Also run the calibration stage (needs the vectors)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pilot
+  cancel-in-progress: false
+
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    environment: modal-gpu
+    timeout-minutes: 350
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      N: ${{ inputs.n }}
+      TILT_BENCH_HF_SECRET: ""  # the pilot never pushes: no need for the huggingface secret
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Install modal (from uv.lock)
+        run: uv sync --locked --only-group modal
+      - name: Pilot
+        run: |
+          set -o pipefail
+          uv run --no-sync modal run modal_app.py::pilot --n "$N" --yes | tee pilot.log
+      - name: Vectors
+        if: inputs.vectors
+        run: |
+          set -o pipefail
+          uv run --no-sync modal run modal_app.py::vectors | tee vectors.log
+      - name: Calibration
+        if: inputs.calibrate
+        run: |
+          set -o pipefail
+          uv run --no-sync modal run modal_app.py::calibrate --yes | tee calibrate.log
+      - name: Job summary
+        if: always()
+        run: |
+          for f in pilot.log vectors.log calibrate.log; do
+            if [ -f "$f" ]; then
+              {
+                echo "### ${f%.log}"
+                echo '```'
+                cat "$f"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

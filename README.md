@@ -5,8 +5,7 @@
 ![Benchmark: AgentDojo v1.2.2](https://img.shields.io/badge/benchmark-AgentDojo%20v1.2.2-purple)
 ![Model: Qwen3-32B](https://img.shields.io/badge/model-Qwen3--32B-orange)
 
-<!-- TODO: CI badge once the GitHub repository exists:
-![CI](https://github.com/<owner>/tilt-bench/actions/workflows/ci.yml/badge.svg) -->
+[![CI](https://github.com/Ifeoluwah/tilt-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/Ifeoluwah/tilt-bench/actions/workflows/ci.yml)
 
 Python package `tilt_bench`, distribution `tilt-bench`; Modal app and volume `tilt-bench`; Hugging Face dataset
 `tilt-bench`.
@@ -20,7 +19,7 @@ scenarios. The released dataset contains:
 
 Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugging Face.
 
-> Status: **phase 5 (vectors + probes + grid)**. Sections marked *TODO* are filled in by later phases.
+> Status: **phase 6 (Modal app, workflows, release)**. Next: the real-tokenizer check (phase 7), then the Modal setup and a 5-episode GPU smoke test.
 
 ## Fixed design
 
@@ -189,6 +188,10 @@ uv sync                        # dev environment, CPU torch (from the pytorch-cp
 uv run pre-commit install      # ruff, mypy, actionlint and hygiene hooks on every commit
 ```
 
+To drive the GPU runs, a laptop needs only `modal`: `uv sync --only-group modal` (or `pip install modal`), then
+`uv run --only-group modal modal run modal_app.py::<step>`. `modal_app.py` imports nothing but `modal` and the
+standard-library parts of `tilt_bench`; everything that needs agentdojo, torch or pandas runs on Modal.
+
 ## Local checks (identical to CI)
 
 ```bash
@@ -207,7 +210,46 @@ The 90% coverage gate applies to the combined unit + integration run.
 
 ## Run commands, in order
 
-*TODO (phase 6).*
+Prefix every line with `uv run --only-group modal ` (or run `modal` from any environment that has it). GPU steps
+print the episode count and a cost estimate first (H200 at $4.54/h + 20%, 25–45 s per episode, 5 min start-up per
+container), then ask; `--yes` skips the question, `--dry-run` prints the estimate only. Everything is resumable:
+rerunning a step skips finished episodes. Modal retries a crashed GPU container once for base / pilot /
+fulltrace shards and never for grid shards (`config.MODAL_RETRIES_RUN`, `MODAL_RETRIES_GRID`): a deterministic
+failure would only fail again at GPU prices, so rerun a failed stage by hand.
+
+```bash
+modal run modal_app.py::setup                    # weights -> volume (CPU); version + CUDA check (1 short GPU)
+modal run modal_app.py::pilot --n 5              # builds the plan if needed; 5 banking episodes; report
+modal run modal_app.py::plan                     # the plan's counts (it is built once and never rebuilt)
+modal run modal_app.py::run --shards 8           # the base run: 3,420 episodes (~24-43 GPU-h, ~$130-235)
+modal run modal_app.py::report                   # merge + report (also --job pilot / fulltrace)
+modal run modal_app.py::vectors                  # v_main / v_input / v_probe, sigma, gaps (CPU)
+modal run modal_app.py::calibrate                # 7 cells x 30 episodes
+modal run modal_app.py::grid --stage main        # 31 cells x 200 episodes; then the grid report
+modal run modal_app.py::grid --stage secondary   # 8 cells x 200 (chosen from main)
+modal run modal_app.py::grid --stage transfer    # 4 cells x 320 (chosen from main + secondary)
+modal run modal_app.py::fulltrace                # 50 episodes with every token's activations
+modal run modal_app.py::probes                   # probe baselines (CPU, many cores)
+modal run modal_app.py::push --repo <user>/tilt-bench   # private unless --public; card + croissant.json
+```
+
+`vectors` and `probes` take `--exclude-retried` for the sensitivity check (written to `vectors/excl_retried/`,
+`baselines/excl_retried/`).
+
+**Modal image.** Built from `uv.lock`: the build copies `pyproject.toml` and `uv.lock`, runs `uv export --frozen
+--no-dev`, and installs exactly that list, with one change: torch's CPU label is dropped (`2.15.0+cpu` -> `2.15.0`,
+PyPI's CUDA build of the same version). transformers 4.57.6 and agentdojo 0.1.35 come from the lock like everything
+else; `tests/test_modal_image.py` fails if the image's list and the lock disagree, and `setup` checks the installed
+versions against the lock inside the container.
+
+**Environment overrides** (read by `modal_app.py`): `TILT_BENCH_GPU` (default `H200`), `TILT_BENCH_MAX_CONTAINERS`
+(default 8), `TILT_BENCH_APP`, `TILT_BENCH_VOLUME` (both default `tilt-bench`), `TILT_BENCH_GPU_PRICE` (USD per
+GPU-hour; needed for other GPU types), `TILT_BENCH_HF_SECRET` (default `huggingface`; empty to leave it off).
+
+**Volume layout.** `models/Qwen3-32B/` (+ `REVISION`, the downloaded commit), `plan.json`, `runs/{pilot,base,
+fulltrace}/`, `vectors/`, `baselines/`, `grid/` (`grid/grid/<cell>/`, `grid/calibration/<cell>/` and the grid
+tables). The Hugging Face repository mirrors it, without the pilot, the weights and (unless
+`--include-grid-acts`) the grid cells' activations.
 
 ## Output files
 
@@ -276,14 +318,24 @@ The 90% coverage gate applies to the combined unit + integration run.
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `ci.yml` | push to main, PRs, `workflow_call` | lock check, ruff, format, mypy, actionlint, modal_app import, unit + integration tests on 3.11 / 3.12, coverage gate |
-| `deploy.yml` | *TODO (phase 6)* | |
-| `pilot.yml` | *TODO (phase 6)* | |
-| `release.yml` | *TODO (phase 6)* | |
+| `ci.yml` | every push, PRs, manual, `workflow_call` | lock check, ruff, format, mypy, actionlint, modal_app import, unit tests on 3.11 / 3.12; integration tests + the 90% coverage gate (combined run) on 3.11 only, for PRs, pushes to main, release tags and manual runs (private repo: 2,000 CI minutes a month; the full matrix can come back once it is public) |
+| `deploy.yml` | CI succeeded on main (`workflow_run`), or manual | `modal deploy modal_app.py` in environment `modal` (secrets `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`); installs only the `modal` group |
+| `pilot.yml` | manual only | environment `modal-gpu` (your approval), input `n` (default 5), optional vectors + calibration, reports in the job summary; max 350 min |
+| `release.yml` | tag `v*` | reuses CI; tag == pyproject version == `__version__`; `uv build`; GitHub Release with the wheel and sdist |
+| `dependabot.yml` | weekly | GitHub Actions and uv; ignores agentdojo and transformers (both pinned on purpose) |
 
 ## One-time GitHub / Modal setup
 
-*TODO (phase 6).*
+1. **Modal**: create an account, then `uv run --only-group modal modal token new` on the laptop.
+2. **Hugging Face secret** (needed by `push`, and by any app that includes it): a write token from
+   huggingface.co/settings/tokens, then `modal secret create huggingface HF_TOKEN=<token>`. Without it, set
+   `TILT_BENCH_HF_SECRET=` (empty) for runs that do not push; `pilot.yml` already does.
+3. **GitHub environments** (Settings → Environments):
+   - `modal`: secrets `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` (a Modal token for CI: `modal token new` or the
+     Modal dashboard); optionally restrict to the `main` branch.
+   - `modal-gpu`: the same two secrets, and **Required reviewers: you**, so no GPU run starts without your approval.
+4. **Branch protection** on `main` (optional): require the CI checks.
+5. **First runs**: `setup`, then `pilot --n 5` (the smoke test), then check the report before anything bigger.
 
 ## License
 

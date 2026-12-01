@@ -2288,6 +2288,9 @@ dev = [
     { name = "ruff" },
     { name = "types-pyyaml" },
 ]
+modal = [
+    { name = "modal" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2318,6 +2321,7 @@ dev = [
     { name = "ruff", specifier = ">=0.14" },
     { name = "types-pyyaml" },
 ]
+modal = [{ name = "modal", specifier = ">=1.0" }]
 
 [[package]]
 name = "tokenizers"

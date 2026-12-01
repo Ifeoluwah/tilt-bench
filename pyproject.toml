@@ -32,6 +32,10 @@ dev = [
     "actionlint-py>=1.7",
     "pandas-stubs",
     "types-PyYAML",
+    { include-group = "modal" },
+]
+# All a laptop (and the deploy / pilot workflows) needs: `uv run --only-group modal modal run modal_app.py::<step>`.
+modal = [
     "modal>=1.0",
 ]
 

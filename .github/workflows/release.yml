@@ -1,0 +1,39 @@
+name: Release
+
+# On a v* tag: run CI, check that the tag, pyproject's version and tilt_bench.__version__ agree, build, and publish
+# a GitHub Release with the wheel and sdist.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: Tag, pyproject and __version__ agree
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PYPROJECT=$(uv run --no-project python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          INIT=$(uv run --no-project python -c "import re; print(re.search(r'__version__ = \"(.+)\"', open('tilt_bench/__init__.py').read()).group(1))")
+          echo "tag=$TAG pyproject=$PYPROJECT __version__=$INIT"
+          test "$TAG" = "v$PYPROJECT"
+          test "$PYPROJECT" = "$INIT"
+      - name: Build
+        run: uv build
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag

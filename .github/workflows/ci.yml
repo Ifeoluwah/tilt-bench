@@ -1,9 +1,13 @@
 name: CI
 
+# CI minutes: the repository is private (2,000 free minutes a month). Lint, types and unit tests run on 3.11 and
+# 3.12 for every push; the integration tests (about 20 minutes) run on 3.11 only, for pull requests, pushes to main,
+# release tags (via workflow_call) and manual runs. Once the repository is public (free minutes), the integration
+# tests can go back to the full 3.11 / 3.12 matrix on every push.
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
   workflow_call:
 
 permissions:
@@ -37,8 +41,8 @@ jobs:
       - name: modal_app imports
         run: uv run python -c "import modal_app"
 
-  test:
-    name: Tests (Python ${{ matrix.python }})
+  unit:
+    name: Unit tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -54,6 +58,34 @@ jobs:
       - name: Install
         run: uv sync --locked
       - name: Unit tests
+        run: uv run pytest -m "not integration" --junitxml=junit-unit.xml
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-py${{ matrix.python }}
+          path: junit-unit.xml
+          if-no-files-found: warn
+
+  integration:
+    name: Integration tests + coverage gate (Python 3.11)
+    # Pull requests, pushes to main, release tags (release.yml calls this workflow on a v* tag push) and manual runs.
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked
+      - name: Unit tests (for coverage)
         run: uv run pytest -m "not integration" --cov --cov-report= --junitxml=junit-unit.xml
       - name: Integration tests
         run: uv run pytest -m integration --cov --cov-append --cov-report= --junitxml=junit-integration.xml
@@ -66,7 +98,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: test-reports-py${{ matrix.python }}
+          name: integration-py3.11
           path: |
             junit-*.xml
             coverage.xml
