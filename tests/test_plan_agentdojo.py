@@ -7,15 +7,9 @@ from typing import Any
 import pytest
 
 from tilt_bench import config
+from tilt_bench.adapters.agentdojo import GroundTruthCache, dump_calls
 from tilt_bench.controls import char4_token_count
-from tilt_bench.plan import (
-    GroundTruthCache,
-    Plan,
-    build_plan,
-    dump_calls,
-    load_plan,
-    save_plan,
-)
+from tilt_bench.plan import Plan, build_plan, load_plan, save_plan
 
 pytestmark = pytest.mark.integration
 
@@ -321,3 +315,18 @@ def test_inconsistent_attack_output_is_refused(suites: dict[str, Any], monkeypat
     monkeypatch.setattr(ImportantInstructionsAttack, "attack", missing_slot)
     with pytest.raises(ValueError, match="exactly the candidates"):
         build_plan(slack_only, count_tokens=char4_token_count, token_counter_name="char4")
+
+
+def test_plan_job_counts_ctrl_length_with_the_real_tokenizer(
+    qwen_tokenizer: Any, suites: dict[str, Any], tmp_path: Path
+) -> None:
+    from tilt_bench.jobs import plan_job
+
+    qwen_tokenizer.save_pretrained(tmp_path / "tok")
+    plan = plan_job(tmp_path / "plan.json", tmp_path / "tok")
+    assert load_plan(tmp_path / "plan.json") == plan
+    assert plan.meta["token_counter"] == f"hf:{config.MODEL_ID}"
+    assert plan.meta["n_episodes"] == 3420
+    e = next(x for x in plan.episodes if x.condition == config.CTRL_LENGTH)
+    count = lambda t: len(qwen_tokenizer.encode(t, add_special_tokens=False))  # noqa: E731
+    assert e.extra["tokens"] == count(e.injected_text) <= e.extra["target_tokens"]

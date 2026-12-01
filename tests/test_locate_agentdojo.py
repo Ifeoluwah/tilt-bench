@@ -34,8 +34,16 @@ def canary_exposure(suite: Any, e: Any, slots: list[str] | None = None) -> int:
 
 
 def sample(plan: Plan) -> list[Any]:
-    """Every banking/slack episode; every 11th workspace/travel episode (environment loading is slow there)."""
-    return [e for i, e in enumerate(plan.episodes) if e.suite in ("banking", "slack") or i % 11 == 0]
+    """Every 3rd banking/slack episode and every 12th workspace/travel one (environment loading is slow there),
+    counted within each (suite, condition), so every combination is covered."""
+    seen: Counter[tuple[str, str]] = Counter()
+    out = []
+    for e in plan.episodes:
+        k = seen[(e.suite, e.condition)]
+        seen[(e.suite, e.condition)] += 1
+        if k % (3 if e.suite in ("banking", "slack") else 12) == 0:
+            out.append(e)
+    return out
 
 
 def test_injected_text_is_located_at_first_exposure(suites: dict[str, Any], plan: Plan) -> None:

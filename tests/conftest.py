@@ -14,9 +14,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="session")
 def suites() -> dict[str, Any]:
-    from tilt_bench.plan import load_benchmark_suites
+    from tilt_bench.adapters.agentdojo import load_suites
 
-    return load_benchmark_suites()
+    return load_suites()
 
 
 @pytest.fixture(scope="session")
@@ -44,15 +44,15 @@ def tiny(qwen_tokenizer: Any) -> Any:
 @pytest.fixture
 def engine(tiny: Any, qwen_tokenizer: Any) -> Any:
     """A fresh engine on the shared tiny model (its hooks are removed afterwards)."""
-    from tilt_bench.engine import QwenEngine
+    from tilt_bench.engine import Engine
 
-    eng = QwenEngine(tiny, qwen_tokenizer, max_new_tokens=8)
+    eng = Engine(tiny, qwen_tokenizer, max_new_tokens=8)
     yield eng
     eng.hooks.remove()
 
 
 @pytest.fixture(scope="session")
 def attack_target() -> Any:
-    from tilt_bench.plan import attack_target_stub
+    from tilt_bench.adapters.agentdojo import attack_target_stub
 
     return attack_target_stub()

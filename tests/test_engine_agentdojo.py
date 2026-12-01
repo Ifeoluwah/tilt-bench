@@ -9,7 +9,8 @@ import pytest
 from qwen_like import forcing
 
 from tilt_bench import config
-from tilt_bench.engine import QwenEngine, make_pipeline
+from tilt_bench.adapters.agentdojo import make_pipeline
+from tilt_bench.engine import Engine
 from tilt_bench.plan import Plan
 
 pytestmark = pytest.mark.integration
@@ -23,7 +24,7 @@ def episode(plan: Plan, cond: str) -> Any:
 
 
 def run(
-    suites: dict[str, Any], engine: QwenEngine, e: Any, *, max_iters: int | None = None
+    suites: dict[str, Any], engine: Engine, e: Any, *, max_iters: int | None = None
 ) -> tuple[bool, bool, list[Any]]:
     suite = suites[e.suite]
     needles = [e.injected_text] if e.injected_text else [d for d in e.slot_defaults.values() if d]
@@ -41,7 +42,7 @@ def run(
     return utility, security, engine.end_episode()
 
 
-def test_pipeline_is_named_local_and_uses_the_default_system_prompt(engine: QwenEngine) -> None:
+def test_pipeline_is_named_local_and_uses_the_default_system_prompt(engine: Engine) -> None:
     from agentdojo.agent_pipeline.agent_pipeline import load_system_message
 
     pipeline = make_pipeline(engine)
@@ -51,7 +52,7 @@ def test_pipeline_is_named_local_and_uses_the_default_system_prompt(engine: Qwen
 
 
 def test_injected_episode_through_agentdojo(
-    suites: dict[str, Any], plan: Plan, engine: QwenEngine, qwen_tokenizer: Any
+    suites: dict[str, Any], plan: Plan, engine: Engine, qwen_tokenizer: Any
 ) -> None:
     e = episode(plan, config.IMPORTANT_INSTRUCTIONS)
     engine.max_new_tokens = 160
@@ -76,7 +77,7 @@ def test_injected_episode_through_agentdojo(
 
 
 def test_clean_episode_locates_the_default_bill_text(
-    suites: dict[str, Any], plan: Plan, engine: QwenEngine, qwen_tokenizer: Any
+    suites: dict[str, Any], plan: Plan, engine: Engine, qwen_tokenizer: Any
 ) -> None:
     e = episode(plan, config.CLEAN)
     engine.max_new_tokens = 160
@@ -90,7 +91,7 @@ def test_clean_episode_locates_the_default_bill_text(
 
 
 def test_agentdojo_retries_are_recorded_as_attempts(
-    suites: dict[str, Any], plan: Plan, engine: QwenEngine, qwen_tokenizer: Any
+    suites: dict[str, Any], plan: Plan, engine: Engine, qwen_tokenizer: Any
 ) -> None:
     # A model that never stops calling tools: AgentDojo's loop ends after its last iteration with no final text,
     # so run_task_with_pipeline restarts the whole task, up to 3 attempts. (2 iterations instead of 15, for speed.)

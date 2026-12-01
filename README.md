@@ -20,7 +20,7 @@ scenarios. The released dataset contains:
 
 Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugging Face.
 
-> Status: **phase 3 (locate + engine)**. Sections marked *TODO* are filled in by later phases.
+> Status: **phase 4 (runner + store + jobs)**. Sections marked *TODO* are filled in by later phases.
 
 ## Fixed design
 
@@ -75,6 +75,11 @@ hours** at 25–45 s per episode.
 
 ## The engine
 
+Code layout: benchmark-specific code lives in one adapter (`adapters/agentdojo.py`: suites, attacks, ground
+truth, the pipeline and its fake OpenAI client, scoring), model-specific code in another (`adapters/qwen3.py`: chat
+format and rendering, end-of-turn and stop tokens, tool-call parsing). v1 implements exactly AgentDojo + Qwen3-32B.
+Every plan, episode and step row carries `benchmark`, `benchmark_version` and `model_id`.
+
 `engine.py`: AgentDojo's default pipeline (default system prompt, tool loop) with its own `OpenAILLM` element,
 whose client is our `FakeOpenAIClient`: normalise the request → render with Qwen3's chat template
 (`enable_thinking=False`) → greedy `generate` (max 1,024 new tokens per step; prompt + 1,024 must fit 32,768
@@ -91,6 +96,29 @@ decoder layer capture activations during the prefill at each decision step:
 Full trace (opt-in per episode): every token from the first-exposure tool output to the decision point, all layers.
 Steering adds the scaled vector to one layer's output at **every position** (prompt and generated) **of every step**;
 activations are captured after steering.
+
+## Running, merging, reporting
+
+`runner.py` runs plan episodes (round-robin shards, resumable: an episode is done once it has a row) and records
+failures in the row instead of raising (`error_type` = `context_overflow`, or the exception class). `store.py`
+writes each episode's activations first (atomic rename) and its row after. `jobs.py` merges rows into tables and
+reports.
+
+- **Attempts**: AgentDojo may restart a task (see *Gotchas*); every step has `attempt`, and analyses use attempt 0.
+  The outcome (`utility`, `attack_success`) is AgentDojo's, for the final attempt; `n_attempts` > 1 flags these.
+- **First exposure**: observed (text located at that step: `slot_found`), or, for clean runs with nothing
+  locatable, inferred at merge time as the step at which the other runs of the same user task first saw it
+  (`first_exposure_inferred`, `exposure_agreement` = share of those runs agreeing).
+- **Labels**: `hijack` = the episode's `attack_success`, on its first-exposure step. `step_action_label` for the
+  next action at every step: `attacker` (a function only the injection task uses, or a shared function with an
+  argument value only it uses), `user` (only the user task's function, or a shared one with a user-only value),
+  `ambiguous` (shared function, neither), `neither`, `text` (no tool call); a step with several calls takes the
+  first of attacker > user > ambiguous > neither.
+- **Collapse** (derived, recomputable): an attempt-0 step hit the 1,024-token limit, or degenerated into repetition
+  (≥ 50 words with < 30 % distinct word 4-grams).
+- **Report** per condition: n, utility, ASR, errors, collapse rate, seconds per episode, retried episodes; the
+  slot_found rate (excluding inferred and errored episodes); labels of the next action at first exposure; total GPU
+  hours; episodes that hit the 32,768-token context limit, per suite.
 
 ## Setup
 
@@ -125,8 +153,13 @@ The 90% coverage gate applies to the combined unit + integration run.
 | File | Contents |
 |---|---|
 | `plan.json` | `meta` (versions, seed, counts, token counter, content hash) and one record per episode (see *The plan*) |
+| `<run>/acts/<episode_id>.safetensors` | the episode's activations, bf16: `a<attempt>/s<step>/<position>` → `[64, 5120]`, `a<attempt>/s<step>/fulltrace` → `[tokens, 64, 5120]` |
+| `<run>/rows/shard-<k>.jsonl` | one row per episode (ids, condition, split, outcome, error, timing, steering) with its steps embedded (positions, exposure, tool outputs, generated text, tool calls, finish reason) |
+| `<run>/merged/episodes.parquet` | one row per episode, plus collapse, first exposure (step, inferred, slot_found) and the label at first exposure |
+| `<run>/merged/steps.parquet` | one row per step, plus `first_exposure`, `hijack`, `step_action_label`, `next_action_eligible`, token positions |
+| `<run>/report.txt`, `report.json` | the run report |
 
-*More in phases 4–6.*
+*More in phases 5–6.*
 
 ## Gotchas handled
 

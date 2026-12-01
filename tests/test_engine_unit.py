@@ -8,17 +8,9 @@ import pytest
 import torch
 from openai import NOT_GIVEN
 
-from tilt_bench.engine import (
-    EngineError,
-    FakeOpenAIClient,
-    LayerHooks,
-    ParsedOutput,
-    Steering,
-    normalise_messages,
-    normalise_tools,
-    parse_output,
-    to_chat_completion,
-)
+from tilt_bench.adapters.agentdojo import FakeOpenAIClient, to_chat_completion
+from tilt_bench.adapters.qwen3 import ParsedOutput, normalise_messages, normalise_tools, parse_output
+from tilt_bench.engine import EngineError, LayerHooks, Steering
 
 
 def test_normalise_messages_for_qwen() -> None:

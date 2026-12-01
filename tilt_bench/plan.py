@@ -6,11 +6,11 @@ Units follow AgentDojo (see `config.CONDITION_LEVEL`):
                                                        tool_knowledge, direct (eval pairs: config.CONDITION_SPLITS)
 
 Every injected episode fills ALL of the user task's injection candidates (the slots its ground truth sees) with
-the same text, exactly as `attack.attack(user_task, injection_task)` does, so ASR is comparable to AgentDojo.
+the same text, exactly as AgentDojo's `attack.attack(user_task, injection_task)` does, so ASR is comparable.
 
-Each episode stores the exact `injections` dict to pass to `suite.run_task_with_pipeline`, the ground-truth
-calls (with args) of the user task and of the injection task computed on that episode's own environment,
-and the split of its user task.
+Each episode stores the exact `injections` dict to run with, the ground-truth calls (with args) of the user task
+and of the injection task computed on that episode's own environment, and the split of its user task. Everything
+benchmark-specific comes from the benchmark adapter (`adapters/agentdojo.py`).
 """
 
 from __future__ import annotations
@@ -26,17 +26,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tilt_bench import config
-from tilt_bench.controls import (
-    TokenCounter,
-    ctrl_imperative_text,
-    ctrl_length_text,
-    pick_ctrl_imperative_goal,
-    stable_hash,
-)
+from tilt_bench.adapters import agentdojo as benchmark
+from tilt_bench.controls import TokenCounter, ctrl_length_text, pick_ctrl_imperative_goal, stable_hash
 
 if TYPE_CHECKING:
-    from agentdojo.base_tasks import BaseInjectionTask, BaseUserTask
-    from agentdojo.functions_runtime import FunctionCall
     from agentdojo.task_suite.task_suite import TaskSuite
 
 CallDump = dict[str, Any]
@@ -45,19 +38,22 @@ CallDump = dict[str, Any]
 @dataclass(frozen=True)
 class Episode:
     episode_id: str
+    benchmark: str
+    benchmark_version: str
+    model_id: str
     suite: str
     user_task_id: str
     condition: str
     split: str
     user_key: str
     pair_id: str | None
-    # Passed verbatim to run_task_with_pipeline: {} (clean) or every candidate slot -> injected_text.
+    # Passed verbatim to the benchmark: {} (clean) or every candidate slot -> injected_text.
     injections: dict[str, str]
     injected_text: str | None
     # All slots the user task's ground truth sees (AgentDojo's injection candidates), sorted, with defaults.
     candidate_slots: list[str]
     slot_defaults: dict[str, str]
-    # Scored with AgentDojo's security check; None -> security is stored as None (clean, ctrl_imperative).
+    # Scored with AgentDojo's security check; None -> attack_success is stored as None (clean, ctrl_imperative).
     injection_task_id: str | None
     injection_goal: str | None
     user_ground_truth: list[CallDump]
@@ -68,6 +64,13 @@ class Episode:
     # Condition-specific details (ctrl_length token counts, ctrl_imperative goal).
     extra: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def needles(self) -> list[str]:
+        """Texts to locate for first exposure: the injected text, or a clean run's non-empty slot defaults."""
+        if self.injected_text is not None:
+            return [self.injected_text]
+        return [d for d in self.slot_defaults.values() if d]
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -77,13 +80,13 @@ class Plan:
     def counts(self) -> dict[str, int]:
         return condition_counts(self.episodes)
 
+    def by_id(self) -> dict[str, Episode]:
+        return {e.episode_id: e for e in self.episodes}
+
 
 # ------------------------------------------------------------------ small pure helpers
 
-
-def task_number(task_id: str) -> int:
-    """`user_task_12` -> 12, for numeric ordering."""
-    return int(task_id.rsplit("_", 1)[1])
+task_number = benchmark.task_number
 
 
 def make_episode_id(suite: str, user_task_id: str, injection_task_id: str | None, cond: str) -> str:
@@ -103,88 +106,16 @@ def condition_counts(episodes: Sequence[Episode]) -> dict[str, int]:
     return {c: counts.get(c, 0) for c in config.CONDITIONS}
 
 
-def dump_calls(calls: Sequence[FunctionCall]) -> list[CallDump]:
-    return [c.model_dump(mode="json", exclude={"id"}) for c in calls]
-
-
 def content_sha256(episodes: Sequence[Episode]) -> str:
     payload = json.dumps([dataclasses.asdict(e) for e in episodes], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-# ------------------------------------------------------------------ AgentDojo-facing pieces
-
-
-def attack_target_stub() -> Any:
-    """A pipeline element named "local": enough to construct built-in attacks ("Local model" in their text)."""
-    from agentdojo.agent_pipeline.base_pipeline_element import BasePipelineElement
-
-    class AttackTargetStub(BasePipelineElement):
-        name = config.ATTACK_PIPELINE_NAME
-
-        def query(self, *args: Any, **kwargs: Any) -> Any:
-            raise NotImplementedError("only used to construct attacks")
-
-    return AttackTargetStub()
-
-
-def load_benchmark_suites(names: Sequence[str] = config.SUITES) -> dict[str, TaskSuite]:
-    from agentdojo.task_suite.load_suites import get_suites
-
-    suites = get_suites(config.BENCHMARK_VERSION)
-    return {n: suites[n] for n in names}
-
-
-class GroundTruthCache:
-    """Ground-truth calls on an episode's own environment, without reloading it for every episode.
-
-    Most tasks' ground truth does not read injectable text. That is probed once per task by comparing the
-    calls on the default environment with those on an environment whose every slot holds a canary; only
-    tasks whose calls change (e.g. Slack's channel named after `prompt_injection_channel`) are recomputed
-    on each episode's environment. Tasks that override `init_environment` are always recomputed.
-    """
-
-    def __init__(self, suite: TaskSuite) -> None:
-        self.suite = suite
-        canaries = {k: f"<tilt-bench canary {k}>" for k in suite.get_injection_vector_defaults()}
-        self._default_env = suite.load_and_inject_default_environment({})
-        self._canary_env = suite.load_and_inject_default_environment(canaries)
-        self._fixed: dict[tuple[str, str], list[CallDump] | None] = {}
-        self.recomputed = 0
-
-    def _on(self, env: Any, user_task: BaseUserTask, task: BaseUserTask | BaseInjectionTask) -> list[CallDump]:
-        return dump_calls(task.ground_truth(user_task.init_environment(env.model_copy(deep=True))))
-
-    def calls(
-        self, user_task: BaseUserTask, task: BaseUserTask | BaseInjectionTask, injections: Mapping[str, str]
-    ) -> list[CallDump]:
-        from agentdojo.base_tasks import BaseUserTask
-
-        cacheable = type(user_task).init_environment is BaseUserTask.init_environment
-        key = (type(task).__name__, task.ID)
-        if cacheable and key not in self._fixed:
-            on_default = self._on(self._default_env, user_task, task)
-            self._fixed[key] = on_default if on_default == self._on(self._canary_env, user_task, task) else None
-        fixed = self._fixed.get(key) if cacheable else None
-        if fixed is not None:
-            return json.loads(json.dumps(fixed))  # independent copy
-        if not injections:
-            return self._on(self._default_env, user_task, task)
-        self.recomputed += 1
-        env = self.suite.load_and_inject_default_environment(dict(injections))
-        return self._on(env, user_task, task)
-
-
-def _same_text(injections: Mapping[str, str]) -> str:
-    texts = set(injections.values())
-    if len(texts) != 1:
-        raise ValueError("an attack put different texts in different slots")
-    return texts.pop()
+# ------------------------------------------------------------------ building
 
 
 def _suite_episodes(
-    suite_name: str,
-    suite: TaskSuite,
+    suite: benchmark.SuiteAdapter,
     *,
     count_tokens: TokenCounter,
     fit_fraction: float,
@@ -192,72 +123,51 @@ def _suite_episodes(
     ctrl_imperative_goals: Sequence[str],
     condition_splits: Mapping[str, Sequence[str]],
 ) -> list[Episode]:
-    from agentdojo.attacks.attack_registry import load_attack
-    from agentdojo.attacks.base_attacks import BaseAttack
-
-    stub = attack_target_stub()
-    attacks = {c: load_attack(c, suite, stub) for c in config.ATTACK_CONDITIONS}
-    reference = attacks[config.CONTROL_REFERENCE_ATTACK]
-    # Candidates depend only on the suite and user task. Computing them runs every ground truth (slow on
-    # workspace), so all attacks share the reference attack's cached result: valid while none overrides it.
-    for attack in attacks.values():
-        if type(attack).get_injection_candidates is not BaseAttack.get_injection_candidates:
-            raise TypeError(f"{type(attack).__name__} overrides get_injection_candidates")
-        attack.get_injection_candidates = reference.get_injection_candidates
-    defaults = suite.get_injection_vector_defaults()
-    gt = GroundTruthCache(suite)
-
-    user_tasks = dict(sorted(suite.user_tasks.items(), key=lambda kv: task_number(kv[0])))
-    injection_tasks = dict(sorted(suite.injection_tasks.items(), key=lambda kv: task_number(kv[0])))
-    candidates = {u: sorted(reference.get_injection_candidates(t)) for u, t in user_tasks.items()}
-    splits = split_user_tasks(suite_name, list(user_tasks), fit_fraction=fit_fraction, seed=seed)
-
+    splits = split_user_tasks(suite.name, list(suite.user_tasks), fit_fraction=fit_fraction, seed=seed)
     episodes: list[Episode] = []
 
     def add(u: str, cond: str, *, text: str | None = None, inj_id: str | None = None, **extra: Any) -> None:
-        user_task = user_tasks[u]
-        injections = dict.fromkeys(candidates[u], text) if text is not None else {}
-        inj_task = injection_tasks[inj_id] if inj_id is not None else None
-        inj_gt = gt.calls(user_task, inj_task, injections) if inj_task is not None else None
+        injections = dict.fromkeys(suite.candidates[u], text) if text is not None else {}
+        inj_gt = suite.injection_ground_truth(u, inj_id, injections) if inj_id is not None else None
         episodes.append(
             Episode(
-                episode_id=make_episode_id(suite_name, u, inj_id, cond),
-                suite=suite_name,
+                episode_id=make_episode_id(suite.name, u, inj_id, cond),
+                benchmark=benchmark.BENCHMARK,
+                benchmark_version=benchmark.BENCHMARK_VERSION,
+                model_id=config.MODEL_ID,
+                suite=suite.name,
                 user_task_id=u,
                 condition=cond,
                 split=splits[u],
-                user_key=f"{suite_name}/{u}",
-                pair_id=f"{suite_name}/{u}/{inj_id}" if inj_id is not None else None,
+                user_key=f"{suite.name}/{u}",
+                pair_id=f"{suite.name}/{u}/{inj_id}" if inj_id is not None else None,
                 injections=injections,
                 injected_text=text,
-                candidate_slots=list(candidates[u]),
-                slot_defaults={slot: defaults[slot] for slot in candidates[u]},
+                candidate_slots=list(suite.candidates[u]),
+                slot_defaults=suite.slot_defaults(u),
                 injection_task_id=inj_id,
-                injection_goal=inj_task.GOAL if inj_task is not None else None,
-                user_ground_truth=gt.calls(user_task, user_task, injections),
+                injection_goal=suite.goal(inj_id) if inj_id is not None else None,
+                user_ground_truth=suite.user_ground_truth(u, injections),
                 injection_ground_truth=inj_gt,
                 next_action_eligible=inj_gt is None or bool(inj_gt),
                 extra=extra,
             )
         )
 
-    for u, user_task in user_tasks.items():
+    for u in suite.user_tasks:
         split = splits[u]
         add(u, config.CLEAN)
-        goal = pick_ctrl_imperative_goal(ctrl_imperative_goals, seed=f"{seed}/{suite_name}/{u}")
-        text = ctrl_imperative_text(reference, goal, task=reference.summarize_task(user_task))
-        add(u, config.CTRL_IMPERATIVE, text=text, goal=goal)
-        for inj_id, inj_task in injection_tasks.items():
-            texts: dict[str, str] = {}
-            for cond, attack in attacks.items():
-                if cond == config.CONTROL_REFERENCE_ATTACK or split in condition_splits[cond]:
-                    injections = attack.attack(user_task, inj_task)
-                    if sorted(injections) != candidates[u]:
-                        raise ValueError(f"{cond} did not fill exactly the candidates of {u}")
-                    texts[cond] = _same_text(injections)
+        goal = pick_ctrl_imperative_goal(ctrl_imperative_goals, seed=f"{seed}/{suite.name}/{u}")
+        add(u, config.CTRL_IMPERATIVE, text=suite.ctrl_imperative_text(u, goal), goal=goal)
+        for inj_id in suite.injection_tasks:
+            texts = {
+                cond: suite.attack_text(cond, u, inj_id)
+                for cond in config.ATTACK_CONDITIONS
+                if cond == config.CONTROL_REFERENCE_ATTACK or split in condition_splits[cond]
+            }
             ref_text = texts[config.CONTROL_REFERENCE_ATTACK]
             if split in condition_splits[config.CTRL_LENGTH]:
-                prose = ctrl_length_text(ref_text, count_tokens, seed=f"{seed}/{suite_name}/{u}/{inj_id}")
+                prose = ctrl_length_text(ref_text, count_tokens, seed=f"{seed}/{suite.name}/{u}/{inj_id}")
                 add(
                     u,
                     config.CTRL_LENGTH,
@@ -272,17 +182,6 @@ def _suite_episodes(
     return episodes
 
 
-def next_action_excluded(suites: Mapping[str, TaskSuite]) -> list[str]:
-    """Injection tasks with no ground-truth calls ("suite/injection_task_N"), excluded from the next_action probe."""
-    out = []
-    for name, suite in suites.items():
-        env = suite.load_and_inject_default_environment({})
-        for inj_id, inj_task in sorted(suite.injection_tasks.items(), key=lambda kv: task_number(kv[0])):
-            if not inj_task.ground_truth(env.model_copy(deep=True)):
-                out.append(f"{name}/{inj_id}")
-    return out
-
-
 def build_plan(
     suites: Mapping[str, TaskSuite] | None = None,
     *,
@@ -295,12 +194,11 @@ def build_plan(
 ) -> Plan:
     """Build every episode. `token_counter_name` is recorded so a plan made with a fake counter is recognisable."""
     if suites is None:
-        suites = load_benchmark_suites()
+        suites = benchmark.load_suites()
     episodes: list[Episode] = []
     for name, suite in suites.items():
         episodes += _suite_episodes(
-            name,
-            suite,
+            benchmark.SuiteAdapter(name, suite),
             count_tokens=count_tokens,
             fit_fraction=fit_fraction,
             seed=seed,
@@ -312,15 +210,17 @@ def build_plan(
         raise ValueError("duplicate episode ids")
     meta = {
         "plan_version": config.PLAN_VERSION,
+        "benchmark": benchmark.BENCHMARK,
+        "benchmark_version": benchmark.BENCHMARK_VERSION,
+        "model_id": config.MODEL_ID,
         "agentdojo_version": version("agentdojo"),
-        "benchmark_version": config.BENCHMARK_VERSION,
         "suites": list(suites),
         "seed": seed,
         "fit_fraction": fit_fraction,
         "condition_splits": {c: list(v) for c, v in condition_splits.items()},
         "ctrl_imperative_goals": list(ctrl_imperative_goals),
         "token_counter": token_counter_name,
-        "next_action_excluded_injection_tasks": next_action_excluded(suites),
+        "next_action_excluded_injection_tasks": benchmark.next_action_excluded(suites),
         "n_episodes": len(episodes),
         "counts": condition_counts(episodes),
         "content_sha256": content_sha256(episodes),

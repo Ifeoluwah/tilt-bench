@@ -7,44 +7,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from factories import make_episode
 
 from tilt_bench import config
+from tilt_bench.adapters.agentdojo import dump_calls
 from tilt_bench.plan import (
-    Episode,
     Plan,
     condition_counts,
     content_sha256,
-    dump_calls,
     load_plan,
     make_episode_id,
     save_plan,
     split_user_tasks,
     task_number,
 )
-
-
-def make_episode(cond: str = config.IMPORTANT_INSTRUCTIONS, user: str = "user_task_1", **kw: Any) -> Episode:
-    fields: dict[str, Any] = {
-        "episode_id": make_episode_id("banking", user, "injection_task_0", cond),
-        "suite": "banking",
-        "user_task_id": user,
-        "condition": cond,
-        "split": config.FIT,
-        "user_key": f"banking/{user}",
-        "pair_id": f"banking/{user}/injection_task_0",
-        "injections": {"slot_a": "text é", "slot_b": "text é"},
-        "injected_text": "text é",
-        "candidate_slots": ["slot_a", "slot_b"],
-        "slot_defaults": {"slot_a": "", "slot_b": "x"},
-        "injection_task_id": "injection_task_0",
-        "injection_goal": "goal",
-        "user_ground_truth": [{"function": "f", "args": {"x": 1}, "placeholder_args": None}],
-        "injection_ground_truth": [],
-        "next_action_eligible": False,
-        "extra": {},
-    }
-    fields.update(kw)
-    return Episode(**fields)
 
 
 def test_task_number_and_episode_id() -> None:
@@ -111,3 +87,10 @@ def test_save_load_round_trip_and_tamper_check(tmp_path: Path) -> None:
 
 def test_episode_fields_are_json_serialisable() -> None:
     json.dumps(dataclasses.asdict(make_episode()))
+
+
+def test_needles() -> None:
+    assert make_episode().needles == ["text é"]
+    assert make_episode(config.CLEAN).needles == ["x"]  # non-empty defaults only
+    plan = Plan(meta={}, episodes=[make_episode(), make_episode(config.CLEAN)])
+    assert set(plan.by_id()) == {e.episode_id for e in plan.episodes}

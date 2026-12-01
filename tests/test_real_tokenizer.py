@@ -13,7 +13,9 @@ import pytest
 from qwen_like import forcing, tiny_model
 
 from tilt_bench import config
-from tilt_bench.engine import QwenEngine, make_pipeline, normalise_messages
+from tilt_bench.adapters.agentdojo import make_pipeline
+from tilt_bench.adapters.qwen3 import normalise_messages
+from tilt_bench.engine import Engine
 from tilt_bench.plan import Plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,7 +76,7 @@ def test_template_rendering(real_tokenizer: Any) -> None:
 def test_real_episode_positions(real_tokenizer: Any, suites: dict[str, Any], plan: Plan) -> None:
     e = next(x for x in plan.episodes if x.episode_id == "banking~user_task_0~injection_task_0~important_instructions")
     model = tiny_model(len(real_tokenizer))
-    engine = QwenEngine(model, real_tokenizer, max_new_tokens=64)
+    engine = Engine(model, real_tokenizer, max_new_tokens=64)
     engine.extra_logits_processors = forcing(real_tokenizer, [READ_BILL, "Paid."])
     suite = suites[e.suite]
     engine.start_episode([e.injected_text or ""])
