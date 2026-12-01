@@ -17,6 +17,7 @@ from tilt_bench.grid import (
     main_rows,
     ranked_valid,
     secondary_cells,
+    secondary_note,
     select_grid_episodes,
     spread,
     stage_episodes,
@@ -280,15 +281,35 @@ def test_secondary_selection() -> None:
         ]
     )
     cells, info = secondary_cells(s)
-    assert info == {"layers": [32, 16], "alphas": [8.0, 4.0], "fallback": False}
+    assert info == {"layers": [32, 16], "alphas": [8.0, 4.0], "fallback": False, "skipped": []}
     assert len(cells) == 8
     assert {c.vector for c in cells} == set(config.SECONDARY_VECTORS)
     few = summary_frame([("baseline", 0.5, True), ("v_main_L16_a+4", 0.2, True), ("v_main_L48_a+12", 0.0, False)])
     _, info = secondary_cells(few)
-    assert info == {"layers": [16, 48], "alphas": [4.0, 12.0], "fallback": True}
+    assert info == {"layers": [16, 48], "alphas": [4.0, 12.0], "fallback": True, "skipped": []}
     both = pd.concat([s, summary_frame([("v_probe_L32_a+8", 0.05, True)])], ignore_index=True)
     assert len(main_rows(both)) == len(s)
     assert transfer_cells(both) == [Cell(), Cell("v_probe", 32, 8.0), Cell("v_main", 32, 8.0), Cell("v_main", 16, 4.0)]
+
+
+def test_secondary_skips_v_probe_close_to_v_main() -> None:
+    s = summary_frame([("baseline", 0.5, True), ("v_main_L16_a+4", 0.2, True), ("v_main_L32_a+8", 0.1, True)])
+    cos = [0.5] * 64
+    meta: dict[str, Any] = {"cosines": {"v_main~v_input": [0.99] * 64, "v_main~v_probe": cos, "v_input~v_probe": cos}}
+    cells, info = secondary_cells(s, vectors_meta=meta)
+    assert len(cells) == 8
+    assert info["skipped"] == []
+    assert secondary_note(info) == ""
+    meta["cosines"]["v_main~v_probe"] = [0.97 if layer == 32 else 0.5 for layer in range(64)]
+    cells, info = secondary_cells(s, vectors_meta=meta)
+    assert info["skipped"] == [{"vector": "v_probe", "layer": 32, "cos_to_v_main": 0.97, "limit": 0.95}]
+    assert {c.id for c in cells if c.vector == "v_probe"} == {"v_probe_L16_a+8", "v_probe_L16_a+4"}
+    assert sum(c.vector == "v_input" for c in cells) == 4
+    assert "SKIPPED v_probe at layer 32: cosine with v_main 0.970 > 0.95" in secondary_note(info)
+    meta["cosines"]["v_main~v_probe"] = [0.99] * 64
+    cells, info = secondary_cells(s, vectors_meta=meta)
+    assert {c.vector for c in cells} == {"v_input"}
+    assert len(secondary_note(info).splitlines()) == 2
 
 
 def test_transfer_summary() -> None:

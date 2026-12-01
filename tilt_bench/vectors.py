@@ -30,6 +30,37 @@ if TYPE_CHECKING:
 GROUP_CTRL = "ctrl_imperative"
 GROUP_RESISTED = "resisted"
 GROUP_HIJACKED = "hijacked"
+COSINE_PAIRS = (("v_main", "v_input"), ("v_main", "v_probe"), ("v_input", "v_probe"))
+
+
+def cos_to_v_main(meta: Mapping[str, Any], name: str) -> list[float]:
+    """Per-layer cosine of a saved vector with v_main, from vectors.json."""
+    return list(meta["cosines"][f"v_main~{name}"])
+
+
+def format_cosines(meta: Mapping[str, Any]) -> str:
+    """Per-layer cosines between v_main, v_input and v_probe; grid layers are marked, and v_probe ~ v_main above the
+    secondary skip threshold is flagged."""
+    cos = meta["cosines"]
+    n_layers = len(next(iter(cos.values())))
+    grid = set(config.GRID_LAYERS)
+    limit = config.SECONDARY_SKIP_COS_TO_V_MAIN.get("v_probe")
+    pairs = list(cos)
+    lines = [f"cosines between vectors (v_probe = {meta.get('v_probe_direction')}; * = grid layer)"]
+    lines.append("layer  " + "  ".join(f"{p:>16}" for p in pairs))
+    for layer in range(n_layers):
+        high = limit is not None and cos["v_main~v_probe"][layer] > limit
+        flag = f"  v_probe ~ v_main > {limit}" if high else ""
+        mark = "*" if layer in grid else " "
+        lines.append(f"{layer:>4}{mark}  " + "  ".join(f"{cos[p][layer]:>16.3f}" for p in pairs) + flag)
+    if limit is not None:
+        high = [g for g in sorted(grid) if g < n_layers and cos["v_main~v_probe"][g] > limit]
+        lines.append(
+            f"v_probe ~ v_main > {limit} at grid layers {high}: secondary skips v_probe at any of them it picks"
+            if high
+            else f"v_probe ~ v_main <= {limit} at every grid layer: the secondary stage runs v_probe"
+        )
+    return "\n".join(lines)
 
 
 def groups_of(meta: pd.DataFrame) -> np.ndarray:
@@ -142,6 +173,9 @@ def compute_vectors(
             "cos_to_v_main": {
                 name: [float(a @ b) for a, b in zip(arr, stacked["v_main"], strict=True)]
                 for name, arr in {**extra, "v_input": stacked["v_input"]}.items()
+            },
+            "cosines": {
+                f"{a}~{b}": [float(x @ y) for x, y in zip(stacked[a], stacked[b], strict=True)] for a, b in COSINE_PAIRS
             },
         },
         extra=extra,

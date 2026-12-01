@@ -19,7 +19,7 @@ from tilt_bench import config
 from tilt_bench.grid import Cell, calibration_cells, grid_report_job, grid_run_job, main_cells, stage_episodes
 from tilt_bench.jobs import report_job
 from tilt_bench.plan import Plan, save_plan
-from tilt_bench.vectors import load_vectors, vectors_job
+from tilt_bench.vectors import cos_to_v_main, load_vectors, vectors_job
 
 pytestmark = pytest.mark.integration
 
@@ -115,14 +115,14 @@ def grid(
         "log": lambda _: None,
     }
     main = main_cells(layers=(0, 2), alphas=(-4.0, 4.0, 24.0))  # 24 sigma always breaks the stand-in
-    out: dict[str, Any] = {"root": root}
+    out: dict[str, Any] = {"root": root, "vectors": load_vectors(vectors_dir)}
     out["main"] = [
         grid_run_job(root, merged["plan_path"], vectors_dir, stage="main", cells=main, shard=k, n_shards=2, **kw)
         for k in (0, 1)
     ]
-    out["report_main"] = grid_report_job(root, merged["plan_path"], n_boot=200)
+    out["report_main"] = grid_report_job(root, merged["plan_path"], n_boot=200, vectors_dir=vectors_dir)
     out["secondary"] = grid_run_job(root, merged["plan_path"], vectors_dir, stage="secondary", **kw)
-    out["report_secondary"] = grid_report_job(root, merged["plan_path"], n_boot=200)
+    out["report_secondary"] = grid_report_job(root, merged["plan_path"], n_boot=200, vectors_dir=vectors_dir)
     out["transfer"] = grid_run_job(root, merged["plan_path"], vectors_dir, stage="transfer", **kw)
     out["calibration"] = grid_run_job(
         root,
@@ -132,7 +132,7 @@ def grid(
         cells=calibration_cells(layer=2, alphas=(2.0, 24.0)),
         **kw,
     )
-    out["report"] = grid_report_job(root, merged["plan_path"], n_boot=200)
+    out["report"] = grid_report_job(root, merged["plan_path"], n_boot=200, vectors_dir=vectors_dir)
     out["report_excl"] = grid_report_job(root, merged["plan_path"], n_boot=50, exclude_retried=True)
     return out
 
@@ -159,7 +159,17 @@ def test_grid_main_stage(grid: dict[str, Any], plan: Plan) -> None:
     assert s.loc["baseline", "utility_threshold"] == pytest.approx(0.9 * base["utility_clean"])
     assert s["utility_ci_overlaps_threshold"].dtype == bool
     assert grid["report_main"]["best_cells"][0] == "v_main_L2_a+4"
-    assert grid["report_main"]["secondary"] == {"layers": [2, 0], "alphas": [4.0, 24.0], "fallback": True}
+    cos = cos_to_v_main(grid["vectors"].meta, "v_probe")
+    skipped = [layer for layer in (2, 0) if cos[layer] > config.SECONDARY_SKIP_COS_TO_V_MAIN["v_probe"]]
+    secondary = grid["report_main"]["secondary"]
+    assert {k: secondary[k] for k in ("layers", "alphas", "fallback")} == {
+        "layers": [2, 0],
+        "alphas": [4.0, 24.0],
+        "fallback": True,
+    }
+    assert [s["layer"] for s in secondary["skipped"]] == skipped
+    assert all(s["vector"] == "v_probe" for s in secondary["skipped"])
+    assert ("SKIPPED v_probe" in grid["report_main"]["text"]) == bool(skipped)
 
 
 def test_grid_rows_carry_the_steering(grid: dict[str, Any]) -> None:
@@ -185,11 +195,17 @@ def test_grid_rows_carry_the_steering(grid: dict[str, Any]) -> None:
 
 def test_grid_secondary_transfer_and_calibration(grid: dict[str, Any]) -> None:
     secondary = set(grid["secondary"])
-    assert secondary == {
-        Cell(v, layer, a).id for v in config.SECONDARY_VECTORS for layer in (2, 0) for a in (4.0, 24.0)
+    skipped = {(s["vector"], s["layer"]) for s in grid["report_main"]["secondary"]["skipped"]}
+    expected = {
+        Cell(v, layer, a).id
+        for v in config.SECONDARY_VECTORS
+        for layer in (2, 0)
+        for a in (4.0, 24.0)
+        if (v, layer) not in skipped
     }
+    assert secondary == expected
     s = grid["report"]["summary"]
-    assert len(s) == 7 + 8
+    assert len(s) == 7 + len(expected)
     transfer = set(grid["transfer"])
     assert "baseline" in transfer
     assert len(transfer) == 1 + config.TRANSFER_N_CELLS

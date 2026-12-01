@@ -286,8 +286,11 @@ def report(job: str = "base") -> None:
 
 @app.local_entrypoint()
 def vectors(exclude_retried: bool = False) -> None:
-    """Steering vectors from the base run (CPU)."""
-    print(make_vectors.remote(exclude_retried))
+    """Steering vectors from the base run (CPU); prints the per-layer cosines between v_main, v_input and v_probe."""
+    out = make_vectors.remote(exclude_retried)
+    cosines = out.pop("cosines", "")
+    print(out)
+    print(cosines)
 
 
 def _grid(stage: str, shards: int, yes: bool, dry_run: bool) -> None:

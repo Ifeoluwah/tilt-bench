@@ -18,11 +18,14 @@ from tilt_bench.analysis import (
     unit,
 )
 from tilt_bench.vectors import (
+    COSINE_PAIRS,
     GROUP_CTRL,
     GROUP_HIJACKED,
     GROUP_RESISTED,
     activation_pattern,
     compute_vectors,
+    cos_to_v_main,
+    format_cosines,
     groups_of,
     load_vectors,
     projection_stats,
@@ -171,7 +174,7 @@ def test_vectors_recover_planted_directions_with_defensive_sign() -> None:
     vec = compute_vectors(x, groups, clusters)
     for layer in (1, 2):
         assert cos(vec.units["v_main"][layer], -u) > 0.95  # defensive: away from hijacked
-        assert cos(vec.units["v_probe"][layer], -u) > 0.8
+        assert cos(vec.units["v_probe"][layer], -u) > 0.95  # the activation pattern recovers the planted direction
         assert cos(vec.units["v_input"][layer], -unit(2 * w + u)) > 0.95  # ii - ctrl = 3w + 1.5u
         assert vec.sigma["v_main"][layer] == pytest.approx(1.0, abs=0.15)  # the noise, not the gap
         assert vec.sigma_pooled["v_main"][layer] > 1.2  # the pooled std includes the hijacked/resisted gap
@@ -183,19 +186,29 @@ def test_vectors_recover_planted_directions_with_defensive_sign() -> None:
         assert np.allclose(np.linalg.norm(vec.units[v], axis=1), 1.0, atol=1e-5)
     assert vec.meta["groups"] == {GROUP_CTRL: 80, GROUP_RESISTED: 120, GROUP_HIJACKED: 120}
     assert len(vec.meta["probe_C"]) == 3
-    assert vec.meta["v_probe_direction"] == config.V_PROBE_DIRECTION == "filter"
-    assert np.array_equal(vec.units["v_probe"], vec.extra["v_probe_filter"])
-    assert cos(vec.extra["v_probe_pattern"][1], -u) > 0.95
+    assert vec.meta["v_probe_direction"] == config.V_PROBE_DIRECTION == "pattern"
+    assert np.array_equal(vec.units["v_probe"], vec.extra["v_probe_pattern"])
+    assert cos(vec.extra["v_probe_filter"][1], -u) > 0.1  # the filter is pulled toward the quiet dimensions
     assert vec.meta["cos_to_v_main"]["v_probe_pattern"][1] > 0.95
     assert len(vec.meta["cos_to_v_main"]["v_input"]) == 3
+    cosines = vec.meta["cosines"]
+    assert set(cosines) == {"v_main~v_input", "v_main~v_probe", "v_input~v_probe"}
+    for (a, b), key in zip(COSINE_PAIRS, cosines, strict=True):
+        assert key == f"{a}~{b}"
+        assert np.allclose(cosines[key], np.sum(vec.units[a] * vec.units[b], axis=1), atol=1e-5)
+    assert cosines["v_main~v_probe"] == cos_to_v_main(vec.meta, "v_probe")
+    text = format_cosines(vec.meta)
+    assert len(text.splitlines()) == 2 + 3 + 1
+    assert "v_probe ~ v_main > 0.95" in text.splitlines()[3]  # layer 1: same planted direction
+    assert "at every grid layer" in text  # the 3-layer test vectors reach no grid layer
     step = vec.steering_vector("v_main", 1, 4.0)
     assert np.allclose(step, 4.0 * vec.sigma["v_main"][1] * vec.units["v_main"][1])
 
 
 def test_v_probe_direction_switch() -> None:
     x, groups, clusters, _, _ = planted_vectors()
-    vec = compute_vectors(x, groups, clusters, probe_kw={"Cs": [1.0]}, v_probe_direction="pattern")
-    assert np.array_equal(vec.units["v_probe"], vec.extra["v_probe_pattern"])
+    vec = compute_vectors(x, groups, clusters, probe_kw={"Cs": [1.0]}, v_probe_direction="filter")
+    assert np.array_equal(vec.units["v_probe"], vec.extra["v_probe_filter"])
     with pytest.raises(ValueError, match="v_probe_direction"):
         compute_vectors(x, groups, clusters, v_probe_direction="other")
 

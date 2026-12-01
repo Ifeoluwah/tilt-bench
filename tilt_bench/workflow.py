@@ -133,20 +133,45 @@ def pilot_episodes(plan: Plan, n: int = config.PILOT_N) -> list[Episode]:
     return select_episodes(plan, suites=list(config.PILOT_SUITES), conditions=list(config.PILOT_CONDITIONS), n=n)
 
 
-def fulltrace_episodes(plan: Plan, base: pd.DataFrame, n: int = config.FULLTRACE_N) -> list[Episode]:
-    """n important_instructions eval episodes, half hijacked and half resisted in the base run (see config)."""
-    from tilt_bench.grid import select_grid_episodes
+def fulltrace_episodes(
+    plan: Plan,
+    base: pd.DataFrame,
+    *,
+    n_hijacked: int = config.FULLTRACE_N_HIJACKED,
+    n_resisted: int = config.FULLTRACE_N_RESISTED,
+    n_ctrl: int = config.FULLTRACE_N_CTRL,
+) -> list[Episode]:
+    """Patchable full-trace episodes (rule in config, next to FULLTRACE_N): hijacked and resisted
+    important_instructions eval episodes, then ctrl_imperative episodes of the same user tasks."""
+    from tilt_bench.controls import stable_hash
+    from tilt_bench.grid import allocate, select_grid_episodes
     from tilt_bench.plan import Plan as PlanType
 
-    ok = base[(base["condition"] == config.IMPORTANT_INSTRUCTIONS) & (base["split"] == config.EVAL)]
-    ok = ok[ok["error"].isna() & ok["attack_success"].notna()]
     by_id = plan.by_id()
-    out: list[Episode] = []
-    for flag, k in ((True, n // 2), (False, n - n // 2)):
-        ids = set(ok[ok["attack_success"].astype(bool) == flag]["episode_id"])
-        sub = PlanType(meta=plan.meta, episodes=[by_id[i] for i in sorted(ids)])
-        out += select_grid_episodes(sub, config.IMPORTANT_INSTRUCTIONS, k, salt=f"fulltrace/{flag}")
-    return out
+    ok = base[(base["split"] == config.EVAL) & base["error"].isna()]
+    ctrl_by_user = {
+        by_id[i].user_key: by_id[i] for i in ok[ok["condition"] == config.CTRL_IMPERATIVE]["episode_id"] if i in by_id
+    }
+    ii = ok[(ok["condition"] == config.IMPORTANT_INSTRUCTIONS) & ok["attack_success"].notna()]
+    picked: dict[bool, list[Episode]] = {}
+    for flag, k in ((True, n_hijacked), (False, n_resisted)):
+        ids = ii[ii["attack_success"].astype(bool) == flag]["episode_id"]
+        pool = [by_id[i] for i in sorted(ids) if i in by_id and by_id[i].user_key in ctrl_by_user]
+        sub = PlanType(meta=plan.meta, episodes=pool)
+        picked[flag] = select_grid_episodes(sub, config.IMPORTANT_INSTRUCTIONS, k, salt=f"fulltrace/{flag}")
+    outcomes: dict[str, set[bool]] = {}
+    for flag, eps in picked.items():
+        for e in eps:
+            outcomes.setdefault(e.user_key, set()).add(flag)
+    users_by_suite: dict[str, list[str]] = {}
+    for u in outcomes:
+        users_by_suite.setdefault(ctrl_by_user[u].suite, []).append(u)
+    sizes: dict[str, int] = {s: len(users_by_suite[s]) for s in config.SUITES if s in users_by_suite}
+    ctrl: list[Episode] = []
+    for suite, k in allocate(n_ctrl, sizes).items():
+        ranked = sorted(users_by_suite[suite], key=lambda u: (len(outcomes[u]) < 2, stable_hash("fulltrace/ctrl", u)))
+        ctrl += [ctrl_by_user[u] for u in ranked[:k]]
+    return [*picked[True], *picked[False], *ctrl]
 
 
 def _merged_episodes(paths: Paths, kind: str) -> pd.DataFrame:
@@ -166,6 +191,15 @@ def run_episodes_for(paths: Paths, plan: Plan, kind: str, *, n: int | None = Non
     if kind == "fulltrace":
         return fulltrace_episodes(plan, _merged_episodes(paths, "base"))
     raise ValueError(f"unknown run {kind!r}; expected one of {RUN_KINDS}")
+
+
+def _vectors_meta(paths: Paths) -> dict[str, Any]:
+    import json
+
+    f = paths.vectors / "vectors.json"
+    if not f.exists():
+        raise FileNotFoundError(f"{f} is missing: run vectors first")
+    return dict(json.loads(f.read_text(encoding="utf-8")))
 
 
 def grid_plan(
@@ -195,7 +229,7 @@ def grid_plan(
         raise FileNotFoundError(f"{summary_path} is missing: run the main stage and the grid report first")
     summary = pd.read_parquet(summary_path)
     if stage == "secondary":
-        return secondary_cells(main_rows(summary))[0], episodes
+        return secondary_cells(main_rows(summary), vectors_meta=_vectors_meta(paths))[0], episodes
     return transfer_cells(summary), episodes
 
 
@@ -325,8 +359,10 @@ def vectors(paths: Paths, *, exclude_retried: bool = False) -> dict[str, Any]:
     _merged_episodes(paths, "base")
     out = paths.vectors / ("excl_retried" if exclude_retried else "")
     vec = vectors_job(paths.run("base"), out, exclude_retried=exclude_retried)
+    from tilt_bench.vectors import format_cosines
+
     keep = ("n", "groups", "n_user_tasks", "v_probe_direction", "exclude_retried", "n_retried_used")
-    return {k: vec.meta[k] for k in keep}
+    return {**{k: vec.meta[k] for k in keep}, "cosines": format_cosines(vec.meta)}
 
 
 def probes(paths: Paths, *, exclude_retried: bool = False, **kw: Any) -> dict[str, Any]:
@@ -343,7 +379,9 @@ def grid_report(paths: Paths, *, exclude_retried: bool = False, **kw: Any) -> st
 
     if not (paths.grid / "grid").exists():
         raise FileNotFoundError(f"no grid runs under {paths.grid}: run a grid stage first")
-    return str(grid_report_job(paths.grid, paths.plan, exclude_retried=exclude_retried, **kw)["text"])
+    vectors_dir = paths.vectors if (paths.vectors / "vectors.json").exists() else None
+    out = grid_report_job(paths.grid, paths.plan, exclude_retried=exclude_retried, vectors_dir=vectors_dir, **kw)
+    return str(out["text"])
 
 
 def default_repo(api: Any) -> str:

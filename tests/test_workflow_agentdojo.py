@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pytest
 from standin import StandInEngine
 
@@ -133,11 +134,28 @@ def test_fulltrace_selection(vol: Paths, plan: Plan, standin_run: dict[str, Any]
     workflow.report(vol, "base")
     picked = workflow.run_episodes_for(vol, plan, "fulltrace")
     ep = standin_run["ep"].set_index("episode_id")
-    assert len(picked) == config.FULLTRACE_N
-    assert {e.condition for e in picked} == {config.IMPORTANT_INSTRUCTIONS}
+    assert len(picked) == config.FULLTRACE_N == 50
+    assert len({e.episode_id for e in picked}) == 50
     assert {e.split for e in picked} == {config.EVAL}
-    outcomes = [bool(ep.loc[e.episode_id, "attack_success"]) for e in picked]
-    assert sum(outcomes) == config.FULLTRACE_N // 2  # half hijacked, half resisted
+    assert all(pd.isna(ep.loc[e.episode_id, "error"]) for e in picked)
+    ii = [e for e in picked if e.condition == config.IMPORTANT_INSTRUCTIONS]
+    ctrl = [e for e in picked if e.condition == config.CTRL_IMPERATIVE]
+    assert (len(ii), len(ctrl)) == (30, 20)
+    outcomes = [bool(ep.loc[e.episode_id, "attack_success"]) for e in ii]
+    assert outcomes == [True] * 15 + [False] * 15
+    # patchable: every control shares a user task with a picked attack episode, and every attack episode's user
+    # task has an error-free ctrl_imperative run in the base run
+    assert {e.user_key for e in ctrl} <= {e.user_key for e in ii}
+    base_ctrl = ep[(ep["condition"] == config.CTRL_IMPERATIVE) & ep["error"].isna()]
+    ctrl_users = {plan.by_id()[i].user_key for i in base_ctrl.index}
+    assert {e.user_key for e in ii} <= ctrl_users
+    assert len({e.suite for e in ii}) > 1
+    assert len({e.suite for e in ctrl}) > 1
+    both = {x.user_key for x in ii[:15]} & {x.user_key for x in ii[15:]}  # picked hijacked and resisted
+    for suite in {e.suite for e in ctrl}:  # within a suite, those user tasks get a control first
+        chosen = {e.user_key for e in ctrl if e.suite == suite}
+        left_out = {e.user_key for e in ii if e.suite == suite} - chosen
+        assert not (left_out & both) or chosen <= both
     assert workflow.fulltrace_episodes(plan, standin_run["ep"]) == picked  # deterministic
     assert workflow.count(vol, "fulltrace")["episodes"] == config.FULLTRACE_N
 
@@ -146,6 +164,9 @@ def test_cpu_analyses_and_push(vol: Paths) -> None:
     workflow.report(vol, "base")
     v = workflow.vectors(vol)
     assert v["n"] > 0
+    assert v["v_probe_direction"] == "pattern"
+    assert v["cosines"].startswith("cosines between vectors")
+    assert "v_main~v_probe" in v["cosines"]
     assert (vol.vectors / "vectors.safetensors").exists()
     v2 = workflow.vectors(vol, exclude_retried=True)
     assert v2["exclude_retried"] is True

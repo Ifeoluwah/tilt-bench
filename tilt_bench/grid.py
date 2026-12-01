@@ -112,9 +112,14 @@ def secondary_cells(
     vectors: Sequence[str] = config.SECONDARY_VECTORS,
     n_layers: int = config.SECONDARY_N_LAYERS,
     n_alphas: int = config.SECONDARY_N_ALPHAS,
+    vectors_meta: Mapping[str, Any] | None = None,
+    skip_cos: Mapping[str, float] = config.SECONDARY_SKIP_COS_TO_V_MAIN,
 ) -> tuple[list[Cell], dict[str, Any]]:
     """The secondary vectors at the best layers x best alphas: distinct values in the ranking order of the valid
-    main cells; if too few are valid, the ranking continues over the other positive-alpha cells (flagged)."""
+    main cells; if too few are valid, the ranking continues over the other positive-alpha cells (flagged).
+
+    With `vectors_meta` (vectors.json), a vector in `skip_cos` is left out at a chosen layer where its cosine with
+    v_main is above the limit (info["skipped"]: vector, layer, cosine)."""
     valid = ranked_valid(main_summary)
     rest = main_summary[(main_summary["alpha"] > 0) & ~main_summary["cell"].isin(valid["cell"])]
     order: list[Any] = [*valid.itertuples(), *rest.sort_values(["asr_all", "cell"]).itertuples()]
@@ -122,12 +127,36 @@ def secondary_cells(
     alphas = list(dict.fromkeys(float(r.alpha) for r in order))[:n_alphas]
     valid_layers = set(valid["layer"].astype(int))
     valid_alphas = set(valid["alpha"].astype(float))
+    skipped = []
+    if vectors_meta is not None:
+        from tilt_bench.vectors import cos_to_v_main
+
+        for v in vectors:
+            if v in skip_cos:
+                cos = cos_to_v_main(vectors_meta, v)
+                skipped += [
+                    {"vector": v, "layer": layer, "cos_to_v_main": round(cos[layer], 4), "limit": skip_cos[v]}
+                    for layer in layers
+                    if layer < len(cos) and cos[layer] > skip_cos[v]
+                ]
+    skip = {(s["vector"], s["layer"]) for s in skipped}
     info = {
         "layers": layers,
         "alphas": alphas,
         "fallback": not (set(layers) <= valid_layers and set(alphas) <= valid_alphas),
+        "skipped": skipped,
     }
-    return [Cell(v, layer, a) for v in vectors for layer in layers for a in alphas], info
+    cells = [Cell(v, layer, a) for v in vectors for layer in layers for a in alphas if (v, layer) not in skip]
+    return cells, info
+
+
+def secondary_note(info: Mapping[str, Any]) -> str:
+    """One line per skipped (vector, layer) of the secondary stage, for logs and the grid report."""
+    return "\n".join(
+        f"secondary: SKIPPED {s['vector']} at layer {s['layer']}: cosine with v_main {s['cos_to_v_main']:.3f} > "
+        f"{s['limit']} (would repeat the v_main cells)"
+        for s in info.get("skipped", [])
+    )
 
 
 def transfer_cells(summary: pd.DataFrame, n: int = config.TRANSFER_N_CELLS) -> list[Cell]:
@@ -397,7 +426,10 @@ def grid_run_job(
         elif stage == "calibration":
             cells = calibration_cells()
         elif stage == "secondary":
-            cells, _ = secondary_cells(main_rows(pd.read_parquet(Path(root) / "grid_summary.parquet")))
+            summary = main_rows(pd.read_parquet(Path(root) / "grid_summary.parquet"))
+            cells, info = secondary_cells(summary, vectors_meta=vec.meta)
+            if secondary_note(info):
+                log(secondary_note(info))
         else:
             cells = transfer_cells(pd.read_parquet(Path(root) / "grid_summary.parquet"))
     loaded = benchmark_suites or benchmark.load_suites(sorted({e.suite for e in episodes}))
@@ -443,9 +475,15 @@ def format_summary(s: pd.DataFrame) -> str:
 
 
 def grid_report_job(
-    root: str | Path, plan_path: str | Path, *, exclude_retried: bool = False, n_boot: int = config.BOOTSTRAP_N
+    root: str | Path,
+    plan_path: str | Path,
+    *,
+    exclude_retried: bool = False,
+    n_boot: int = config.BOOTSTRAP_N,
+    vectors_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Merge every cell, compute metrics with intervals, write the tables, the refusal audit and the report."""
+    """Merge every cell, compute metrics with intervals, write the tables, the refusal audit and the report.
+    With `vectors_dir`, the secondary selection shows the cells skipped for a high cosine with v_main."""
     import pandas as pd
 
     root = Path(root)
@@ -469,7 +507,10 @@ def grid_report_job(
     )
     refusal_audit(audit).to_csv(root / "refusal_audit.csv", index=False, encoding="utf-8-sig")
     main_only = main_rows(summary)
-    secondary = secondary_cells(main_only) if len(main_only) else ([], {})
+    vectors_meta = None
+    if vectors_dir is not None:
+        vectors_meta = json.loads((Path(vectors_dir) / "vectors.json").read_text(encoding="utf-8"))
+    secondary = secondary_cells(main_only, vectors_meta=vectors_meta) if len(main_only) else ([], {})
     best = list(ranked_valid(summary)["cell"].head(config.TRANSFER_N_CELLS)) if len(summary) else []
     text = "\n".join(
         [
@@ -478,6 +519,7 @@ def grid_report_job(
             format_summary(summary),
             f"secondary selection: layers {secondary[1].get('layers')}, alphas {secondary[1].get('alphas')}"
             + ("  (FALLBACK: too few valid main cells)" if secondary[1].get("fallback") else ""),
+            *([secondary_note(secondary[1])] if secondary_note(secondary[1]) else []),
             f"best cells (transfer): {best}",
             "transfer:",
             transfer.to_string(index=False, float_format=lambda x: f"{x:.3f}") if len(transfer) else "  (none)",

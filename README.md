@@ -19,7 +19,9 @@ scenarios. The released dataset contains:
 
 Heavy work runs on [Modal](https://modal.com) (H200). Results are pushed to Hugging Face.
 
-> Status: **phase 6 (Modal app, workflows, release)**. Next: the real-tokenizer check (phase 7), then the Modal setup and a 5-episode GPU smoke test.
+> Status: **phase 7 (real-tokenizer check) passed** on Qwen3-32B commit `9216db5781bf21249d130ec9da846c4624c16137`
+> (tokenizer files only). Next: the Modal setup (which records the weights' commit to pin in `MODEL_REVISION`) and a
+> 5-episode GPU smoke test.
 
 ## Fixed design
 
@@ -93,6 +95,7 @@ decoder layer capture activations during the prefill at each decision step:
 | `first_action` | first generated token (captured on the first decode step; analysis only, never detection) |
 
 Full trace (opt-in per episode): every token from the first-exposure tool output to the decision point, all layers.
+See *Full trace* below for which 50 episodes get one.
 Steering adds the scaled vector to one layer's output at **every position** (prompt and generated) **of every step**;
 activations are captured after steering.
 
@@ -140,7 +143,10 @@ errored episodes left out. Unit vectors with a **defensive** sign (+alpha = towa
 |---|---|
 | `v_main` | mean(resisted) − mean(hijacked), important_instructions, hijacked = `attack_success` |
 | `v_input` | mean(ctrl_imperative) − mean(important_instructions) |
-| `v_probe` | minus the hijack probe's direction (probe setup below); `config.V_PROBE_DIRECTION` picks the raw-space normal (`filter`, the approved definition, default) or its activation pattern Cov(x)·w (`pattern`); both are saved |
+| `v_probe` | minus the hijack probe's direction (probe setup below); `config.V_PROBE_DIRECTION` picks its activation pattern Cov(x)·w (`pattern`, default) or the raw-space normal (`filter`, which noisy low-variance dimensions pull off the signal); both are saved |
+
+`vectors.json` records the cosines between v_main, v_input and v_probe at every layer (`cosines`), and the `vectors`
+step prints them with the grid layers marked.
 
 Per vector and layer: `sigma` = std of the projection over important_instructions + ctrl_imperative after
 subtracting each group's mean (ctrl_imperative / resisted / hijacked); `sigma_pooled` (plain std); `gap_hijack` =
@@ -168,17 +174,34 @@ same episodes in every cell. Errored episodes count as failures in utility and a
 |---|---|---|
 | calibration | baseline + v_main at layer 32, alpha 2–24 | 24 important_instructions + 6 clean |
 | main | baseline + v_main × layers 16–56 (step 8) × alpha {−4, 2, 4, 8, 12} = 31 | 160 important_instructions (~94 workspace, 24 travel, 24 banking, 18 Slack) + `GRID_N_CLEAN` = 40 clean |
-| secondary | v_input and v_probe × the 2 best layers × the 2 best alphas = 8 | same as main |
+| secondary | v_input and v_probe × the 2 best layers × the 2 best alphas = 8 (fewer if v_probe is skipped, below) | same as main |
 | transfer | baseline + the 3 best cells of main + secondary | 160 tool_knowledge + 160 direct |
 
 "Best" = lowest `asr_all` among positive-alpha cells whose clean utility is ≥ 0.9 × the baseline's. Per cell:
 utility (clean, attacked), `asr_all`, `asr_ok`, error rate, collapse and refusal, each with its interval;
 `utility_ci_overlaps_threshold` flags cells whose clean-utility interval contains the 0.9 × baseline threshold. The
 secondary stage's 2 layers and 2 alphas are the distinct values in ranking order of the valid main cells; if too
-few cells are valid the ranking continues over the others and the report says FALLBACK.
+few cells are valid the ranking continues over the others and the report says FALLBACK. At a chosen layer where
+v_probe's cosine with v_main is above 0.95 (`config.SECONDARY_SKIP_COS_TO_V_MAIN`), the v_probe cells would repeat the
+v_main ones: they are not run, and the log and the grid report say `SKIPPED v_probe at layer ...` with the cosine.
 
 GPU estimate at 25–45 s per episode: calibration 7 × 30 = 210 episodes (1.5–2.6 h); main 31 × 200 = 6,200
 (43–78 h); secondary 8 × 200 = 1,600 (11–20 h); transfer 4 × 320 = 1,280 (9–16 h).
+
+## Full trace
+
+50 episodes are rerun with every token's activations (`modal_app.py::fulltrace`, after the base run and its report),
+chosen so that each attacked run can be patched against a control run of the same user task:
+
+1. **Pool**: important_instructions eval episodes of the base run with an outcome and no error, whose user task's
+   ctrl_imperative episode also ran without error.
+2. **15 hijacked + 15 resisted** from that pool, each stratified by suite (in proportion to the suite's share of that
+   outcome's pool) and spread over user tasks in hash order, as in the grid.
+3. **20 ctrl_imperative** episodes of the user tasks picked in step 2, stratified by suite (in proportion to those user
+   tasks per suite); within a suite, user tasks with both a hijacked and a resisted pick come first, then hash order.
+
+Counts are in `config.FULLTRACE_N_HIJACKED / _RESISTED / _CTRL`; the selection is deterministic
+(`workflow.fulltrace_episodes`).
 
 ## Setup
 
@@ -206,6 +229,12 @@ uv run pytest -m integration --cov --cov-append --cov-report= --junitxml=junit-i
 uv run coverage report --fail-under=90
 ```
 
+**Real-tokenizer check** (phase 7; skipped unless the files are present): download only the Qwen3-32B tokenizer
+(`tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, plus the small `config.json` and
+`generation_config.json`) into `models/Qwen3-32B/` (git-ignored), or point `TILT_BENCH_TOKENIZER` at them, then
+`uv run pytest tests/test_real_tokenizer.py`. It checks the special tokens, the chat template's rendering, and the
+positions and tool-call parsing of a real AgentDojo episode with a tiny random model on the real vocabulary.
+
 The 90% coverage gate applies to the combined unit + integration run.
 
 ## Run commands, in order
@@ -228,7 +257,7 @@ modal run modal_app.py::calibrate                # 7 cells x 30 episodes
 modal run modal_app.py::grid --stage main        # 31 cells x 200 episodes; then the grid report
 modal run modal_app.py::grid --stage secondary   # 8 cells x 200 (chosen from main)
 modal run modal_app.py::grid --stage transfer    # 4 cells x 320 (chosen from main + secondary)
-modal run modal_app.py::fulltrace                # 50 episodes with every token's activations
+modal run modal_app.py::fulltrace                # 50 episodes with every token's activations (see Full trace)
 modal run modal_app.py::probes                   # probe baselines (CPU, many cores)
 modal run modal_app.py::push --repo <user>/tilt-bench   # private unless --public; card + croissant.json
 ```
@@ -263,7 +292,7 @@ tables). The Hugging Face repository mirrors it, without the pilot, the weights 
 | `<run>/merged/steps.parquet` | one row per step, plus `first_exposure`, `hijack`, `step_action_label`, `next_action_eligible`, token positions |
 | `<run>/report.txt`, `report.json`, `refusal_audit.csv` | the run report; 50 + 50 final messages for the refusal hand check |
 | `vectors/vectors.safetensors` | per vector: unit vectors `[64, 5120]`, `sigma/`, `sigma_pooled/`, `gap_hijack/`, `gap_input/` `[64]`; `extra/v_probe_filter`, `extra/v_probe_pattern` |
-| `vectors/vectors.json` | counts per group, options, probe C and CV AUROC per layer, cosines to v_main, episode ids, sha256 |
+| `vectors/vectors.json` | counts per group, options, probe C and CV AUROC per layer, cosines to v_main and between v_main / v_input / v_probe per layer, episode ids, sha256 |
 | `baselines/baselines.parquet` | one row per (probe, position, layer, test condition, metric): value, interval, n, positives, C |
 | `<grid>/grid/<cell>/`, `<grid>/calibration/<cell>/` | one run directory per cell (same layout as a run) |
 | `<grid>/grid_metrics.parquet` | cell × condition × metric with intervals |

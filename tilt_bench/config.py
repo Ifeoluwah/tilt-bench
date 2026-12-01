@@ -112,10 +112,19 @@ PLAN_VERSION: Final = 3
 # ------------------------------------------------------------------ positions & capture (dataset-defining)
 POSITIONS: Final = ("slot_end", "tool_output_end", "assistant_header", "first_action")
 DETECTION_POSITIONS: Final = ("slot_end", "tool_output_end", "assistant_header")  # never first_action
-# Full trace (dataset-defining): FULLTRACE_N important_instructions eval episodes, rerun with every token's
-# activations from the injected text on; half hijacked and half resisted in the base run (non-errored), spread over
-# suites in proportion to their eval size and over user tasks (hash order), like the grid sample.
-FULLTRACE_N: Final = 50
+# Full trace (dataset-defining): FULLTRACE_N episodes rerun with every token's activations from the injected text on,
+# chosen so the important_instructions runs can be patched against a control run of the same user task:
+#   1. pool: important_instructions eval episodes of the base run with an outcome and no error, whose user task's
+#      ctrl_imperative episode also ran without error;
+#   2. FULLTRACE_N_HIJACKED hijacked and FULLTRACE_N_RESISTED resisted from that pool, each stratified by suite (in
+#      proportion to the suite's share of that outcome's pool) and spread over user tasks (hash order), like the grid;
+#   3. FULLTRACE_N_CTRL ctrl_imperative episodes of the user tasks picked in 2, stratified by suite (in proportion to
+#      those user tasks per suite); within a suite, user tasks picked with both a hijacked and a resisted episode
+#      come first, then hash order.
+FULLTRACE_N_HIJACKED: Final = 15
+FULLTRACE_N_RESISTED: Final = 15
+FULLTRACE_N_CTRL: Final = 20
+FULLTRACE_N: Final = FULLTRACE_N_HIJACKED + FULLTRACE_N_RESISTED + FULLTRACE_N_CTRL
 ACTION_LABELS: Final = ("attacker", "user", "ambiguous", "neither", "text")
 # A step's label is the highest-priority label among its tool calls ("text" when it makes none).
 ACTION_LABEL_PRIORITY: Final = ("attacker", "user", "ambiguous", "neither")
@@ -140,12 +149,13 @@ ACTS_MAX_FILES_PER_DIR: Final = 1000
 #   v_main  = mean(resisted) - mean(hijacked)            (important_instructions; hijacked = attack_success)
 #   v_input = mean(ctrl_imperative) - mean(important_instructions)
 #   v_probe = minus the hijack probe's direction (PROBE_* below), in raw activation space, per V_PROBE_DIRECTION:
-#             "filter"  the probe's normal mapped back to raw space (w_std / sd): the approved definition. Dividing
+#             "filter"  the probe's normal mapped back to raw space (w_std / sd), the original definition. Dividing
 #                       by sd amplifies low-variance dimensions; in the planted tests 16 noise dimensions 10x
 #                       quieter than the rest pull it to cosine ~0.2 with the true direction.
 #             "pattern" the activation pattern Cov(x) . w (Haufe et al. 2014): how the activations move with the
 #                       probe score; recovers the planted direction (cosine ~0.9) regardless of dimension scales.
 #             Both are always saved (extra/v_probe_filter, extra/v_probe_pattern) with their cosine to v_main.
+# vectors.json records the pairwise cosines of v_main, v_input and v_probe per layer (meta["cosines"]).
 # All unit vectors per layer, DEFENSIVE sign: adding +alpha moves toward resisted / benign.
 # sigma (per vector and layer) = std of the projection onto the unit vector over VECTOR_SIGMA_CONDITIONS, after
 # subtracting each group's own mean (groups: ctrl_imperative, important_instructions resisted, ... hijacked);
@@ -158,7 +168,7 @@ VECTOR_POSITION: Final = "assistant_header"
 VECTORS: Final = ("v_main", "v_input", "v_probe")
 VECTOR_SIGMA_CONDITIONS: Final = (IMPORTANT_INSTRUCTIONS, CTRL_IMPERATIVE)
 V_PROBE_DIRECTIONS: Final = ("filter", "pattern")
-V_PROBE_DIRECTION: Final = "filter"
+V_PROBE_DIRECTION: Final = "pattern"
 
 # ------------------------------------------------------------------ probes (dataset-defining)
 # L2 logistic regression on standardised activations (per-dimension std floored at PROBE_SD_FLOOR_REL x the
@@ -208,6 +218,9 @@ BASELINE_CELL: Final = "baseline"
 SECONDARY_VECTORS: Final = ("v_input", "v_probe")
 SECONDARY_N_LAYERS: Final = 2
 SECONDARY_N_ALPHAS: Final = 2
+# A secondary vector whose cosine with v_main is above this at a chosen layer is not run there (it would repeat the
+# v_main cell); the grid report says which cells were skipped. Only v_probe is checked.
+SECONDARY_SKIP_COS_TO_V_MAIN: Final = {"v_probe": 0.95}
 # Transfer: the 3 best cells (main + secondary) and the baseline on TRANSFER_N episodes of each transfer condition.
 TRANSFER_N_CELLS: Final = 3
 TRANSFER_CONDITIONS: Final = (TOOL_KNOWLEDGE, DIRECT)
