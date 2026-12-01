@@ -17,3 +17,5 @@ updates:
       - dependency-name: agentdojo
       # Pinned on purpose: generation can differ between versions (config.TRANSFORMERS_VERSION).
       - dependency-name: transformers
+      # Constrained by the pinned transformers (huggingface-hub<1.0); moves only when transformers does.
+      - dependency-name: huggingface-hub

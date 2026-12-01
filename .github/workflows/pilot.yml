@@ -38,7 +38,7 @@ jobs:
       TILT_BENCH_HF_SECRET: ""  # the pilot never pushes: no need for the huggingface secret
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Install modal (from uv.lock)
